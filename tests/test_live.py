@@ -1198,5 +1198,91 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertEqual(tok, "ACC_HTTP_OK")
         mock_pw.assert_not_called()
 
+    def test_runaway_shield_ignores_stale_ohlc_high_and_prevents_ping_pong(self):
+        """Root fix: Dec 2 CE 25550 scenario (stale ohlc.high >= 1.5x open while LTP <= open) must NOT ping-pong."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.lot_size = 65
+        manager.entry_discount = 0.10
+        manager.lot_1_target_pct = 0.40
+        manager.max_reentries = 5
+        manager.runaway_block_pct = 0.50
+        manager.runaway_unlock_on_reversion = True
+
+        manager.strategy_state = {
+            'CE': {
+                'strike': 25550, 'day_high': 420.60, 'open_premium': 279.00,
+                'runaway_blocked': False, 'consec_sl': 0, 'trend_frozen': False,
+                'entry_count': 0, 'position': None, 'entry_price': 0.0,
+                'current_sl': 0.0, 'target': 0.0, 'min_price': float('inf'),
+                'unrealized': 0.0, 'price': 237.10, 'entry_time': None,
+                'above_entry_threshold': False, 'recent_sl_times': [], 'cooldown_until': None,
+            },
+            'PE': {'strike': 25750, 'position': None}
+        }
+
+        base_t = datetime.datetime(2026, 12, 2, 12, 20, 0)
+        # Replay 10 consecutive ticks with cumulative o_high=420.60 and LTP around 237
+        for i in range(10):
+            manager._evaluate_strategy_for_leg('CE', 237.10 - i * 0.1, 420.60, 230.0, base_t + datetime.timedelta(seconds=i))
+            self.assertFalse(manager.strategy_state['CE']['runaway_blocked'])
+
+        # Zero RUNAWAY log flood should occur
+        runaway_logs = [l for l in manager.logs if "RUNAWAY" in l]
+        self.assertEqual(len(runaway_logs), 0)
+
+    def test_runaway_oscillation_auto_heal_and_anomaly_learning(self):
+        """Autonomous guard: 4+ live Runaway Shield toggles within 60s latch a 15m silent hold and log anomaly."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.runaway_block_pct = 0.50
+        manager.runaway_unlock_on_reversion = True
+        manager.entry_discount = 0.10
+        manager.max_reentries = 5
+        manager.strategy_state = {
+            'PE': {
+                'strike': 25850, 'day_high': 200.0, 'open_premium': 100.0,
+                'runaway_blocked': False, 'consec_sl': 0, 'trend_frozen': False,
+                'entry_count': 0, 'position': None, 'entry_price': 0.0,
+                'current_sl': 0.0, 'target': 0.0, 'min_price': float('inf'),
+                'unrealized': 0.0, 'price': 100.0, 'entry_time': None,
+                'above_entry_threshold': False, 'recent_sl_times': [], 'cooldown_until': None,
+            }
+        }
+
+        t0 = datetime.datetime(2026, 12, 2, 10, 0, 0)
+        # Oscillate live LTP across 155 (>=150) and 95 (<=100) 4 times in 30 seconds
+        manager._evaluate_strategy_for_leg('PE', 155.0, 155.0, 155.0, t0)                    # flip 1: lock
+        manager._evaluate_strategy_for_leg('PE', 95.0, 155.0, 95.0, t0 + datetime.timedelta(seconds=5))   # flip 2: unlock
+        manager._evaluate_strategy_for_leg('PE', 155.0, 155.0, 95.0, t0 + datetime.timedelta(seconds=10)) # flip 3: lock
+        manager._evaluate_strategy_for_leg('PE', 95.0, 155.0, 95.0, t0 + datetime.timedelta(seconds=15))  # flip 4 -> AUTO-HEAL HOLD
+
+        pe = manager.strategy_state['PE']
+        self.assertTrue(pe['runaway_blocked'])
+        self.assertEqual(pe['runaway_hold_until'], t0 + datetime.timedelta(seconds=15) + datetime.timedelta(minutes=15))
+
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get("category") == "RUNAWAY_OSCILLATION_HEALED" for a in kb.get("anomalies", [])))
+
+        # Subsequent ticks inside hold remain silent & blocked, then unlock once hold expires
+        log_count_before = len(manager.logs)
+        manager._evaluate_strategy_for_leg('PE', 95.0, 155.0, 95.0, t0 + datetime.timedelta(minutes=5))
+        self.assertEqual(len(manager.logs), log_count_before)
+        manager._evaluate_strategy_for_leg('PE', 95.0, 155.0, 95.0, t0 + datetime.timedelta(minutes=16))
+        self.assertIsNone(pe['runaway_hold_until'])
+        self.assertFalse(pe['runaway_blocked'])
+
+    def test_add_log_rate_limiter_stops_flood(self):
+        """Autonomous Log Guard: High-frequency identical tag bursts (>6 in 10s) are throttled cleanly."""
+        manager = LiveManager()
+        for i in range(25):
+            manager.add_log(f"🛡️ [RUNAWAY SHIELD] Spam message {i}")
+        # Distinct tag must never be blocked
+        manager.add_log("[ENTRY #1] Normal trade entry logged cleanly")
+
+        self.assertLessEqual(len(manager.logs), 9)  # 6 allowed + 1 throttle notice + 1 ENTRY #1
+        self.assertTrue(any("[AUTO-HEAL LOG GUARD]" in l for l in manager.logs))
+        self.assertTrue(any("[ENTRY #1]" in l for l in manager.logs))
+
 if __name__ == '__main__':
     unittest.main()

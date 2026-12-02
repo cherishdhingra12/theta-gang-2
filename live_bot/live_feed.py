@@ -51,6 +51,22 @@ def save_symbol_knowledge(knowledge_data):
         print(f"Error saving symbol_knowledge.json: {e}")
         return False
 
+def record_runtime_anomaly(category, details=None):
+    """Persist runtime state/feed anomalies into symbol_knowledge.json for autonomous learning."""
+    try:
+        data = load_symbol_knowledge()
+        if "anomalies" not in data:
+            data["anomalies"] = []
+        now_iso = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).isoformat()
+        entry = {"timestamp": now_iso, "category": category}
+        if isinstance(details, dict):
+            entry.update(details)
+        data["anomalies"].append(entry)
+        data["anomalies"] = data["anomalies"][-50:]
+        save_symbol_knowledge(data)
+    except Exception as e:
+        print(f"Error recording runtime anomaly: {e}")
+
 def load_live_state():
     if not os.path.exists(LIVE_STATE_PATH):
         return None
@@ -350,6 +366,7 @@ class LiveManager:
         self.preflight_completed_date = None
         self.last_watchdog_heal_time = 0.0
         self.consecutive_heal_attempts = {}
+        self._log_rate_state = {}
 
     def place_zerodha_order(self, symbol, transaction_type, quantity, order_type="MARKET", trigger_price=0.0, price=0.0, wait_polls=6):
         """
@@ -1572,15 +1589,33 @@ class LiveManager:
             except queue.Full:
                 pass
 
-    def add_log(self, message):
-        timestamp = self.get_current_time().strftime("%H:%M:%S")
+    def _emit_log_line(self, timestamp, message):
         log_str = f"[{timestamp}] {message}"
         self.logs.append(log_str)
-        # Keep logs list bounded
         if len(self.logs) > 200:
             self.logs.pop(0)
         self.broadcast({"event": "log", "log": log_str})
         print(f"LIVE LOG: {log_str}")
+
+    def add_log(self, message):
+        timestamp = self.get_current_time().strftime("%H:%M:%S")
+        if "[AUTO-HEAL LOG GUARD]" not in message:
+            tag = message[message.index('['):message.index(']') + 1] if ('[' in message and ']' in message and message.index(']') > message.index('[')) else message[:40]
+            now_mono = time.monotonic()
+            bucket = self._log_rate_state.get(tag)
+            if bucket is None or (now_mono - bucket["window_start"]) >= 10.0:
+                if bucket and bucket["suppressed"] > 0:
+                    self._emit_log_line(timestamp, f"⚠️ [AUTO-HEAL LOG GUARD] Suppressed {bucket['suppressed']} repetitive '{tag}' logs in previous window.")
+                self._log_rate_state[tag] = {"window_start": now_mono, "count": 1, "suppressed": 0}
+            else:
+                bucket["count"] += 1
+                if bucket["count"] > 6:
+                    bucket["suppressed"] += 1
+                    if bucket["count"] == 7:
+                        self._emit_log_line(timestamp, f"⚠️ [AUTO-HEAL LOG GUARD] Throttling high-frequency '{tag}' logs (>6/10s) to protect state & disk.")
+                        record_runtime_anomaly("LOG_FLOOD_THROTTLED", {"tag": tag})
+                    return
+        self._emit_log_line(timestamp, message)
 
     def get_current_time(self):
         """Returns the current timezone-aware IST time or mock time."""
@@ -2191,6 +2226,74 @@ class LiveManager:
         except Exception as e:
             self.add_log(f"Error during synchronization: {str(e)}")
 
+    def _normalize_dt_tz(self, dt_val, ref_dt):
+        if isinstance(dt_val, str):
+            try:
+                dt_val = datetime.datetime.fromisoformat(dt_val)
+            except Exception:
+                return None
+        if not dt_val:
+            return None
+        if hasattr(ref_dt, 'tzinfo') and ref_dt.tzinfo is not None and dt_val.tzinfo is None:
+            return ref_dt.tzinfo.localize(dt_val)
+        if hasattr(ref_dt, 'tzinfo') and ref_dt.tzinfo is None and dt_val.tzinfo is not None:
+            return dt_val.replace(tzinfo=None)
+        return dt_val
+
+    def _evaluate_runaway_shield(self, opt_type, strike, state, o_price, current_time):
+        """
+        Evaluate Runaway +50% Premium Shield strictly against live LTP (o_price), never stale cumulative ohlc.high,
+        with autonomous oscillation detection & silent 15-minute cooldown protection.
+        """
+        hold_until = state.get('runaway_hold_until')
+        if hold_until:
+            hold_dt = self._normalize_dt_tz(hold_until, current_time)
+            if hold_dt and current_time < hold_dt:
+                return True
+            state['runaway_hold_until'] = None
+            state['runaway_blocked'] = False
+            state['runaway_flip_times'] = []
+            self.add_log(f"🟢 [RUNAWAY HOLD EXPIRED] {opt_type} {strike} oscillation hold ended. Resuming entry watch.")
+
+        runaway_pct = getattr(self, 'runaway_block_pct', 0.0)
+        open_px = state.get('open_premium', 0.0)
+        if open_px <= 0 and state.get('day_high', 0.0) > 0 and o_price > 0:
+            open_px = o_price
+            state['open_premium'] = open_px
+
+        if not (runaway_pct > 0 and open_px > 0 and o_price > 0):
+            return bool(state.get('runaway_blocked', False))
+
+        runaway_thresh = open_px * (1.0 + runaway_pct)
+        toggled = False
+        if not state.get('runaway_blocked', False) and o_price >= runaway_thresh:
+            state['runaway_blocked'] = True
+            toggled = True
+            self.add_log(f"🛡️ [RUNAWAY SHIELD] {opt_type} {strike} surged +{runaway_pct*100:.0f}%+ vs open (₹{open_px:.2f} -> ₹{o_price:.2f}). Entries paused until reversion.")
+        elif state.get('runaway_blocked', False) and getattr(self, 'runaway_unlock_on_reversion', True) and o_price <= open_px:
+            state['runaway_blocked'] = False
+            toggled = True
+            self.add_log(f"🟢 [RUNAWAY UNLOCKED] {opt_type} {strike} reverted <= open (₹{o_price:.2f} <= ₹{open_px:.2f}). Resuming entry watch.")
+
+        if toggled:
+            flips = []
+            for t in state.get('runaway_flip_times', []):
+                t_dt = self._normalize_dt_tz(t, current_time)
+                if t_dt and hasattr(current_time, '__sub__') and (current_time - t_dt).total_seconds() <= 60.0:
+                    flips.append(t_dt)
+            flips.append(current_time)
+            if len(flips) >= 4:
+                state['runaway_blocked'] = True
+                state['runaway_hold_until'] = current_time + datetime.timedelta(minutes=15)
+                state['runaway_flip_times'] = []
+                hold_str = state['runaway_hold_until'].strftime('%H:%M:%S')
+                self.add_log(f"🛡️ [AUTO-HEAL OSCILLATION] {opt_type} {strike} toggled Runaway Shield 4+ times in 60s. Holding entries silently until {hold_str}.")
+                record_runtime_anomaly("RUNAWAY_OSCILLATION_HEALED", {"leg": opt_type, "strike": strike, "open_premium": round(open_px, 2), "price": round(o_price, 2)})
+            else:
+                state['runaway_flip_times'] = flips
+
+        return bool(state.get('runaway_blocked', False))
+
     def _evaluate_strategy_for_leg(self, opt_type, o_price, o_high, o_low, current_time):
         state = self.strategy_state[opt_type]
         strike = state['strike']
@@ -2253,22 +2356,8 @@ class LiveManager:
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
                 return
 
-            # Dynamic Runaway Premium Shield & Reversion Unlock (asymmetric leg freeze)
-            runaway_pct = getattr(self, 'runaway_block_pct', 0.0)
-            open_px = state.get('open_premium', 0.0)
-            if open_px <= 0 and state.get('day_high', 0.0) > 0 and o_price > 0:
-                open_px = o_price
-                state['open_premium'] = open_px
-            if runaway_pct > 0 and open_px > 0 and o_price > 0:
-                runaway_thresh = open_px * (1.0 + runaway_pct)
-                peak_obs = max(o_price, o_high or 0.0)
-                if not state.get('runaway_blocked', False) and peak_obs >= runaway_thresh:
-                    state['runaway_blocked'] = True
-                    self.add_log(f"🛡️ [RUNAWAY SHIELD] {opt_type} {strike} surged +{runaway_pct*100:.0f}%+ vs open (₹{open_px:.2f} -> ₹{peak_obs:.2f}). Entries paused until reversion.")
-                elif state.get('runaway_blocked', False) and getattr(self, 'runaway_unlock_on_reversion', True) and o_price <= open_px:
-                    state['runaway_blocked'] = False
-                    self.add_log(f"🟢 [RUNAWAY UNLOCKED] {opt_type} {strike} reverted <= open (₹{o_price:.2f} <= ₹{open_px:.2f}). Resuming entry watch.")
-            if state.get('runaway_blocked', False):
+            # Dynamic Runaway Premium Shield & Reversion Unlock (live LTP only + oscillation protection)
+            if self._evaluate_runaway_shield(opt_type, strike, state, o_price, current_time):
                 if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id'):
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
                 return
@@ -3165,6 +3254,12 @@ class AutoPilotScheduler:
                                     if leg_strike and (leg_state.get('day_high', 0.0) <= 0.0 or leg_state.get('price', 0.0) <= 0.0):
                                         self.live_manager.add_log(f"⚡ [Auto-Pilot Watchdog] Invariant breach detected on {leg_type} {leg_strike} (Day High: {leg_state.get('day_high')}). Triggering autonomous recovery...")
                                         self.live_manager.autonomous_heal_strike(leg_type, leg_strike, now)
+                                    if (leg_state.get('runaway_blocked') and not leg_state.get('runaway_hold_until')
+                                            and leg_state.get('open_premium', 0.0) > 0
+                                            and 0 < leg_state.get('price', 0.0) <= leg_state.get('open_premium', 0.0)):
+                                        leg_state['runaway_blocked'] = False
+                                        self.live_manager.add_log(f"⚡ [Auto-Pilot Watchdog] Healed stale runaway_blocked on {leg_type} {leg_strike} (LTP ₹{leg_state.get('price'):.2f} <= open ₹{leg_state.get('open_premium'):.2f}).")
+                                        record_runtime_anomaly("STALE_RUNAWAY_HEALED", {"leg": leg_type, "strike": leg_strike})
                                 
                                 # 2. Invariant Watchdog: Active WebSocket Tokens
                                 required_tokens = len(check_legs)
