@@ -353,13 +353,13 @@ def api_live_config():
             if 'strategy_type' in data:
                 config['strategy_type'] = str(data['strategy_type'])
                 
-            for int_key in ['strike_offset_pe', 'strike_offset_ce', 'max_reentries', 'lot_size']:
+            for int_key in ['strike_offset_pe', 'strike_offset_ce', 'max_reentries', 'lot_size', 'post_sl_cooldown_seconds']:
                 if int_key in data:
                     config[int_key] = int(data[int_key])
             for float_key in ['capital', 'entry_discount', 'lot_1_target', 'iv', 'r', 'daily_loss_limit_pct', 'runaway_block_pct']:
                 if float_key in data:
                     config[float_key] = float(data[float_key])
-            for bool_key in ['enable_2sl_trend_freeze', 'resting_limit_entries', 'runaway_unlock_on_reversion']:
+            for bool_key in ['enable_2sl_trend_freeze', 'lock_leg_after_target_win', 'realistic_paper_charges', 'resting_limit_entries', 'runaway_unlock_on_reversion']:
                 if bool_key in data:
                     config[bool_key] = bool(data[bool_key])
             if 'kite_api_key' in data:
@@ -399,6 +399,12 @@ def api_live_config():
                     live_manager.daily_loss_limit_pct = float(data['daily_loss_limit_pct']) / 100.0
                 if 'enable_2sl_trend_freeze' in data:
                     live_manager.enable_2sl_trend_freeze = bool(data['enable_2sl_trend_freeze'])
+                if 'lock_leg_after_target_win' in data:
+                    live_manager.lock_leg_after_target_win = bool(data['lock_leg_after_target_win'])
+                if 'post_sl_cooldown_seconds' in data:
+                    live_manager.post_sl_cooldown_seconds = int(data['post_sl_cooldown_seconds'])
+                if 'realistic_paper_charges' in data:
+                    live_manager.realistic_paper_charges = bool(data['realistic_paper_charges'])
                 if 'resting_limit_entries' in data:
                     live_manager.resting_limit_entries = bool(data['resting_limit_entries'])
             
@@ -560,8 +566,15 @@ if __name__ == '__main__':
         autopilot_scheduler.start()
     host = os.environ.get('HOST', '127.0.0.1')
     port = int(os.environ.get('PORT', 8080))
+    def _serve_wsgi(h, p):
+        try:
+            from waitress import serve
+            print(f"Starting production Waitress WSGI server on http://{h}:{p}")
+            serve(app, host=h, port=p, threads=32, channel_timeout=3600)
+        except ImportError:
+            app.run(host=h, port=p, debug=False)
     try:
-        app.run(host=host, port=port, debug=False)
+        _serve_wsgi(host, port)
     except Exception as e:
         print(f"Failed to start on {host}:{port} ({e}). Falling back to port 5001...")
-        app.run(host=host, port=5001, debug=False)
+        _serve_wsgi(host, 5001)

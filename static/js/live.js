@@ -520,9 +520,12 @@ document.addEventListener('DOMContentLoaded', () => {
         // 2. Update Accounts Bar
         liveNetEquity.textContent = formatINR(data.account.balance);
         
-        const realized = data.account.realized_pnl;
+        const realized = data.account.net_realized_pnl !== undefined ? data.account.net_realized_pnl : data.account.realized_pnl;
         liveRealizedPnl.textContent = formatINR(realized);
         liveRealizedPnl.className = realized >= 0 ? 'live-acc-value text-green' : 'live-acc-value text-red';
+        if (data.account.charges > 0) {
+            liveRealizedPnl.title = `Gross: ${formatINR(data.account.realized_pnl)} | Charges: -${formatINR(data.account.charges)}`;
+        }
         
         const unrealized = data.account.unrealized_pnl;
         liveUnrealizedPnl.textContent = formatINR(unrealized);
@@ -1042,8 +1045,8 @@ document.addEventListener('DOMContentLoaded', () => {
             sortedDates.forEach(dateStr => {
                 const dayTrades = grouped[dateStr];
                 
-                // Calculate day PnL
-                const dayPnl = dayTrades.reduce((sum, t) => sum + (t.pnl || 0), 0);
+                // Calculate day Net PnL (fallback to gross pnl for older records)
+                const dayPnl = dayTrades.reduce((sum, t) => sum + ((t.net_pnl !== undefined ? t.net_pnl : t.pnl) || 0), 0);
                 const pnlClass = dayPnl >= 0 ? 'text-green' : 'text-red';
                 const pnlSign = dayPnl >= 0 ? '+' : '';
                 
@@ -1106,9 +1109,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const card = document.createElement('div');
         card.className = 'log-trade-card';
         
-        const pnlClass = t.pnl >= 0 ? 'text-green' : 'text-red';
-        const pnlSign = t.pnl >= 0 ? '+' : '';
+        const effectiveNet = t.net_pnl !== undefined ? t.net_pnl : t.pnl;
+        const pnlClass = effectiveNet >= 0 ? 'text-green' : 'text-red';
+        const pnlSign = effectiveNet >= 0 ? '+' : '';
         const cardClass = t.type === 'PE' ? 'badge-pe' : 'badge-ce';
+        const feeNote = t.charges > 0 ? ` <small style="color: var(--text-muted); font-weight: 400;">(Gross ${t.pnl >= 0 ? '+' : ''}${formatINR(t.pnl)} | Fees -${formatINR(t.charges)})</small>` : '';
         
         card.innerHTML = `
             <div class="log-card-header">
@@ -1123,8 +1128,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="log-card-item" style="grid-column: span 2;"><span>Day High X (At Entry)</span><span>₹${t.day_high.toFixed(2)}</span></div>
             </div>
             <div class="log-card-pnl-row" style="font-family: 'Inter', sans-serif;">
-                <span>Net PnL:</span>
-                <span class="${pnlClass}">${pnlSign}${formatINR(t.pnl)}</span>
+                <span>Net PnL:${feeNote}</span>
+                <span class="${pnlClass}">${pnlSign}${formatINR(effectiveNet)}</span>
             </div>
         `;
         return card;
@@ -1259,8 +1264,12 @@ document.addEventListener('DOMContentLoaded', () => {
             incBadgePnl.style.borderColor = totalPnl >= 0 ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)';
         }
         if (incNetPnl) {
-            incNetPnl.textContent = formatINR(totalPnl);
-            incNetPnl.className = totalPnl >= 0 ? 'inc-stat-value text-green' : 'inc-stat-value text-red';
+            const netTot = inc.net_total_pnl !== undefined ? inc.net_total_pnl : totalPnl;
+            incNetPnl.textContent = formatINR(netTot);
+            incNetPnl.className = netTot >= 0 ? 'inc-stat-value text-green' : 'inc-stat-value text-red';
+            if (inc.total_charges > 0) {
+                incNetPnl.title = `Recorded Charges Deducted: -${formatINR(inc.total_charges)}`;
+            }
         }
         if (incTotalTrades) incTotalTrades.textContent = inc.total_trades || 0;
         if (incWinRate) incWinRate.textContent = `${inc.win_rate || 0}%`;

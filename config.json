@@ -13,8 +13,11 @@
   "r": 7.0,
   "runaway_block_pct": 50.0,
   "runaway_unlock_on_reversion": true,
-  "enable_2sl_trend_freeze": false,
+  "enable_2sl_trend_freeze": true,
+  "lock_leg_after_target_win": true,
+  "post_sl_cooldown_seconds": 20,
   "realistic_paper_sl_fill": true,
+  "realistic_paper_charges": true,
   "daily_loss_limit_pct": 6.0,
   "resting_limit_entries": true
 }

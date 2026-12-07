@@ -699,10 +699,10 @@ class TestLiveFeedEngine(unittest.TestCase):
         }
         t = datetime.datetime(2026, 11, 23, 9, 30, 1)
         manager._evaluate_strategy_for_leg('PE', 176.0, 176.0, 176.0, t)
-        # Should trigger entry immediately!
+        # Should trigger entry immediately at actual market price (1:1 parity with LIVE_REAL)!
         pe_state = manager.strategy_state['PE']
         self.assertEqual(pe_state['position'], 'SHORT_2_LOTS')
-        self.assertEqual(pe_state['entry_price'], 180.00) # Capped at target_entry
+        self.assertEqual(pe_state['entry_price'], 176.00)
         self.assertEqual(pe_state['entry_count'], 1)
 
         # Case B: Option opens at 160 (20% discount, outside 5% grace band [170, 180]).
@@ -968,10 +968,17 @@ class TestLiveFeedEngine(unittest.TestCase):
         manager._evaluate_strategy_for_leg('PE', 130.0, 130.0, 130.0, t2)
         self.assertIsNone(manager.strategy_state['PE']['position'])
 
-        # 3. Reversion <= open_premium (100) unlocks runaway shield
+        # 3. Reversion <= open_premium (100) unlocks runaway shield & resets threshold (NO phantom fill at 99!)
         t3 = datetime.datetime(2026, 11, 26, 10, 5, 0)
         manager._evaluate_strategy_for_leg('PE', 99.0, 99.0, 99.0, t3)
         self.assertFalse(manager.strategy_state['PE']['runaway_blocked'])
+        self.assertFalse(manager.strategy_state['PE']['above_entry_threshold'])
+        self.assertIsNone(manager.strategy_state['PE']['position'])
+
+        # Fresh rebound above target_entry (136.80) arms resting limit, then dip fills cleanly
+        t3b = datetime.datetime(2026, 11, 26, 10, 6, 0)
+        manager._evaluate_strategy_for_leg('PE', 140.0, 140.0, 140.0, t3b)
+        manager._evaluate_strategy_for_leg('PE', 135.0, 140.0, 135.0, datetime.datetime(2026, 11, 26, 10, 7, 0))
         self.assertEqual(manager.strategy_state['PE']['position'], 'SHORT_2_LOTS')
 
         # 4. Two consecutive SLs (with realistic paper fill at o_price) freeze the leg for the day
@@ -1127,9 +1134,11 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertAlmostEqual(manager.realized_pnl, (270.0 - 300.0) * 130, places=2)
 
     def test_shifted_breakeven_sl_does_not_increment_loss_counters(self):
-        """Workstream 2: Breakeven Stop Loss (Shifted) must not increment consec_sl or 2-SL freeze defaults False."""
+        """Phase B: Breakeven Stop Loss (Shifted) must not increment consec_sl even with 2-SL freeze enabled by default."""
         manager = LiveManager()
-        self.assertFalse(manager.enable_2sl_trend_freeze)
+        self.assertTrue(manager.enable_2sl_trend_freeze)
+        self.assertTrue(manager.lock_leg_after_target_win)
+        self.assertEqual(manager.post_sl_cooldown_seconds, 20)
         self.assertEqual(manager.daily_loss_limit_pct, 0.06)
 
         manager.mode = "LIVE"
@@ -1283,6 +1292,196 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertLessEqual(len(manager.logs), 9)  # 6 allowed + 1 throttle notice + 1 ENTRY #1
         self.assertTrue(any("[AUTO-HEAL LOG GUARD]" in l for l in manager.logs))
         self.assertTrue(any("[ENTRY #1]" in l for l in manager.logs))
+
+    def test_dec4_runaway_unlock_never_phantom_fills_below_market(self):
+        """Issue 1 Regression: Dec 4 PE 25750 reversion (331 -> 191.10) must NOT phantom-fill at 297.90."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.entry_discount = 0.10
+        manager.lot_1_target_pct = 0.40
+        manager.max_reentries = 5
+        manager.runaway_block_pct = 0.50
+        manager.runaway_unlock_on_reversion = True
+        manager.strategy_state = {'PE': manager._new_leg_state(), 'CE': manager._new_leg_state()}
+        pe = manager.strategy_state['PE']
+        pe.update({'strike': 25750, 'open_premium': 192.05, 'day_high': 289.50, 'above_entry_threshold': True, 'entry_count': 1})
+
+        t_lock = datetime.datetime(2026, 12, 4, 10, 4, 3)
+        manager._evaluate_strategy_for_leg('PE', 289.50, 289.50, 252.95, t_lock)
+        self.assertTrue(pe['runaway_blocked'])
+        self.assertFalse(pe['above_entry_threshold'])
+
+        # Spikes to 331 while blocked, then crashes straight to 191.10 <= 192.05 (Dec 4 exact numbers)
+        pe['day_high'] = 331.0
+        t_unlock = datetime.datetime(2026, 12, 4, 10, 9, 41)
+        manager._evaluate_strategy_for_leg('PE', 191.10, 331.0, 191.10, t_unlock)
+        self.assertFalse(pe['runaway_blocked'])
+        self.assertFalse(pe['above_entry_threshold'])
+        self.assertIsNone(pe['position'])  # ZERO phantom trade at 297.90!
+
+        # At open=192.05, rebounding to 300 re-triggers Runaway Shield (>= 288.08);
+        # once day_high is below runaway threshold (e.g. open=210, day_high=320, target_entry=288),
+        # a valid non-runaway rebound above 288 arms resting limit cleanly and fills on dip.
+        pe['open_premium'] = 210.0
+        pe['runaway_blocked'] = False
+        pe['day_high'] = 320.0
+        manager._evaluate_strategy_for_leg('PE', 295.0, 320.0, 210.0, t_unlock + datetime.timedelta(minutes=2))
+        self.assertTrue(str(pe['entry_order_id']).startswith("SIM-PE-"))
+        self.assertEqual(pe['entry_order_price'], 288.00)
+        manager._evaluate_strategy_for_leg('PE', 287.5, 320.0, 210.0, t_unlock + datetime.timedelta(minutes=3))
+        self.assertEqual(pe['position'], 'SHORT_2_LOTS')
+        self.assertEqual(pe['entry_price'], 288.00)
+
+    def test_virtual_live_resting_limit_depth_slippage_and_charges(self):
+        """Workstream 2 Parity: LIVE uses 0.05 ticks, best_ask slippage on MARKET exits, and deducts Zerodha fees."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.capital = 500000.0
+        manager.lot_size = 65
+        manager.entry_discount = 0.10
+        manager.lot_1_target_pct = 0.40
+        manager.realistic_paper_charges = True
+        manager.strategy_state = {'PE': manager._new_leg_state(), 'CE': manager._new_leg_state()}
+        pe = manager.strategy_state['PE']
+        pe.update({'strike': 25850, 'day_high': 224.65, 'open_premium': 205.0, 'above_entry_threshold': None})
+
+        t0 = datetime.datetime(2026, 12, 7, 12, 18, 0)
+        manager._evaluate_strategy_for_leg('PE', 210.0, 224.65, 205.0, t0)
+        self.assertEqual(pe['entry_order_price'], 202.20)  # NSE 0.05 rounded (not 202.19)
+        self.assertTrue(str(pe['entry_order_id']).startswith("SIM-PE-"))
+
+        # Price crosses below 202.20 -> resting SIM fill at 202.20
+        manager._evaluate_strategy_for_leg('PE', 201.50, 224.65, 201.50, t0 + datetime.timedelta(minutes=1))
+        self.assertEqual(pe['position'], 'SHORT_2_LOTS')
+        self.assertEqual(pe['entry_price'], 202.20)
+        self.assertEqual(pe['target'], 134.80)  # NSE 0.05 rounded (not 134.79)
+
+        # Target hit with best_ask depth = 135.10 -> virtual BUY MARKET fills at 135.10 + records charges
+        pe['best_ask'] = 135.10
+        saved_trades = []
+        with patch('live_feed.save_live_trade', side_effect=lambda rec: saved_trades.append(rec) or True):
+            manager._evaluate_strategy_for_leg('PE', 134.70, 224.65, 134.70, t0 + datetime.timedelta(minutes=10))
+
+        self.assertEqual(len(saved_trades), 1)
+        tr = saved_trades[0]
+        self.assertEqual(tr['exit_price'], 135.10)
+        self.assertGreater(tr['charges'], 0.0)
+        self.assertEqual(tr['net_pnl'], round(tr['pnl'] - tr['charges'], 2))
+        self.assertEqual(manager.realized_charges, tr['charges'])
+
+    def test_virtual_live_enforces_pretrade_margin_gate(self):
+        """Workstream 2 Parity: LIVE rejects entry when virtual cash < 1.15x SPAN+Exposure margin."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.capital = 250000.0  # < 1.15 * 340,000 = 391,000 for 2 lots
+        manager.lot_size = 65
+        manager.strategy_state = {'PE': manager._new_leg_state(), 'CE': manager._new_leg_state()}
+        pe = manager.strategy_state['PE']
+        pe.update({'strike': 25850, 'day_high': 200.0, 'above_entry_threshold': True, 'price': 190.0})
+
+        manager._evaluate_strategy_for_leg('PE', 190.0, 200.0, 190.0, datetime.datetime(2026, 12, 7, 10, 0, 0))
+        self.assertIsNone(pe['entry_order_id'])
+        self.assertIsNone(pe['position'])
+        self.assertTrue(any("Margin Check FAILED" in l for l in manager.logs))
+
+    def test_1_win_done_and_post_sl_micro_cooldown(self):
+        """Phase B Strategy: 1-Win-Done locks leg after Target 1; 20s cooldown blocks 4s whipsaws."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.lot_size = 65
+        manager.enable_2sl_trend_freeze = True
+        manager.lock_leg_after_target_win = True
+        manager.post_sl_cooldown_seconds = 20
+        manager.strategy_state = {'CE': manager._new_leg_state(), 'PE': manager._new_leg_state()}
+        ce = manager.strategy_state['CE']
+        ce.update({'strike': 25650, 'day_high': 200.0, 'open_premium': 195.0, 'above_entry_threshold': True, 'price': 185.0})
+
+        # Entry 1 -> SL at 10:00:00 -> 4s later (10:00:04) BLOCKED -> 25s later (10:00:25) ARMED & ENTERED
+        t0 = datetime.datetime(2026, 12, 7, 10, 0, 0)
+        with patch('live_feed.save_live_trade', return_value=True):
+            manager._evaluate_strategy_for_leg('CE', 180.0, 200.0, 180.0, t0)
+            self.assertEqual(ce['position'], 'SHORT_2_LOTS')
+            manager._evaluate_strategy_for_leg('CE', 202.0, 202.0, 180.0, t0 + datetime.timedelta(seconds=30))
+            self.assertIsNone(ce['position'])
+
+            # 4s later whipsaw blocked
+            manager._evaluate_strategy_for_leg('CE', 190.0, 202.0, 180.0, t0 + datetime.timedelta(seconds=34))
+            self.assertIsNone(ce['entry_order_id'])
+
+            # 25s later (>= 20s) permitted -> enter -> hit Target 1 -> trailing SL exit -> locked for day!
+            t2 = t0 + datetime.timedelta(seconds=55)
+            manager._evaluate_strategy_for_leg('CE', 190.0, 202.0, 180.0, t2)
+            self.assertTrue(str(ce['entry_order_id']).startswith("SIM-CE-"))
+            manager._evaluate_strategy_for_leg('CE', 179.0, 202.0, 179.0, t2 + datetime.timedelta(seconds=5))
+            self.assertEqual(ce['position'], 'SHORT_2_LOTS')
+            manager._evaluate_strategy_for_leg('CE', 120.0, 202.0, 120.0, t2 + datetime.timedelta(minutes=5))
+            self.assertTrue(ce['target_win_locked'])
+            self.assertEqual(ce['position'], 'SHORT_1_LOT')
+
+            # Remaining 1 lot trails cleanly until SL, then leg remains locked for rest of day
+            manager._evaluate_strategy_for_leg('CE', 170.0, 202.0, 120.0, t2 + datetime.timedelta(minutes=10))
+            self.assertIsNone(ce['position'])
+            manager._evaluate_strategy_for_leg('CE', 190.0, 202.0, 120.0, t2 + datetime.timedelta(minutes=20))
+            self.assertIsNone(ce['entry_order_id'])
+
+    def test_websocket_singleton_teardown_and_watchdog_grace(self):
+        """Issues 2 & 3 Regression: Concurrent WS calls never orphan sockets; teardown calls stop_retry + close."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.status = "RUNNING"
+        manager.kite = MagicMock(api_key="K", access_token="T")
+        manager.kite.quote.return_value = {
+            "NSE:NIFTY 50": {"instrument_token": 256265},
+            "NFO:NIFTY26DEC25850PE": {"instrument_token": 111},
+            "NFO:NIFTY26DEC25650CE": {"instrument_token": 222},
+        }
+        manager.get_option_symbol = MagicMock(side_effect=lambda s, o, d: f"NFO:NIFTY26DEC{s}{o}")
+        manager.strategy_state = {
+            'PE': dict(manager._new_leg_state(), strike=25850),
+            'CE': dict(manager._new_leg_state(), strike=25650),
+        }
+
+        created = []
+        def fake_ticker(api_key, access_token):
+            m = MagicMock()
+            m.is_connected.return_value = False
+            created.append(m)
+            return m
+
+        with patch('kiteconnect.KiteTicker', side_effect=fake_ticker):
+            manager._resolve_and_subscribe_tokens(datetime.datetime(2026, 12, 7, 9, 30, 5))
+            # Second concurrent call within 10s handshake must reuse pending connection, NOT spawn orphan!
+            manager._resolve_and_subscribe_tokens(datetime.datetime(2026, 12, 7, 9, 30, 7))
+            self.assertEqual(len(created), 1)
+
+            # Stopping tears down socket with stop_retry() + close()
+            manager.stop()
+            created[0].stop_retry.assert_called()
+            created[0].close.assert_called()
+            self.assertEqual(len(manager._spawned_sockets), 0)
+
+    def test_eod_self_audit_records_daily_telemetry(self):
+        """Phase B Telemetry: EOD self-audit writes today's and 10D rolling net telemetry to symbol_knowledge.json."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        sample_trades = [
+            {"date": "2026-12-07", "type": "CE", "pnl": 4000.0, "charges": 200.0, "net_pnl": 3800.0, "reason": "Target (Lot 1)"},
+            {"date": "2026-12-07", "type": "PE", "pnl": -1500.0, "charges": 100.0, "net_pnl": -1600.0, "reason": "Stop Loss (Initial)"},
+        ]
+        saved_kb = {}
+        with patch('live_feed.load_live_trades', return_value=sample_trades), \
+             patch('live_feed.load_symbol_knowledge', return_value={"expiries": {}, "anomalies": []}), \
+             patch('live_feed.save_symbol_knowledge', side_effect=lambda d: saved_kb.update(d) or True), \
+             patch('live_feed.send_telegram_alert'):
+            manager._run_eod_self_audit(datetime.datetime(2026, 12, 7, 15, 25, 0))
+
+        self.assertEqual(manager.eod_audit_date, "2026-12-07")
+        self.assertEqual(len(saved_kb.get("daily_telemetry", [])), 1)
+        tel = saved_kb["daily_telemetry"][0]
+        self.assertEqual(tel["net_pnl"], 2200.0)
+        self.assertEqual(tel["ce_net"], 3800.0)
+        self.assertEqual(tel["pe_net"], -1600.0)
+
 
 if __name__ == '__main__':
     unittest.main()

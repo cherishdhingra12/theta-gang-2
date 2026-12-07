@@ -26,6 +26,22 @@ def round_to_tick(price, tick_size=0.05):
         return 0.0
     return round(round(float(price) / tick_size) * tick_size, 2)
 
+def calculate_zerodha_option_charges(entry_price, exit_price, qty, include_entry_brokerage=True):
+    """Compute exact Zerodha NSE Options short-sell statutory charges + brokerage."""
+    if qty <= 0 or entry_price <= 0 or exit_price < 0:
+        return 0.0
+    sell_val = float(entry_price) * float(qty)
+    buy_val = float(exit_price) * float(qty)
+    turnover = sell_val + buy_val
+    brokerage = 20.0 * (2 if include_entry_brokerage else 1)
+    stt = 0.001 * sell_val              # 0.10% STT on sell side (options)
+    exchange_txn = 0.0003503 * turnover # NSE options transaction charge
+    ipft = 0.000005 * turnover          # NSE IPFT
+    sebi = 0.000001 * turnover          # SEBI turnover fee
+    stamp = 0.00003 * buy_val           # Stamp duty 0.003% on buy side
+    gst = 0.18 * (brokerage + exchange_txn + ipft + sebi)
+    return round(brokerage + stt + exchange_txn + ipft + sebi + stamp + gst, 2)
+
 def load_symbol_knowledge():
     if not os.path.exists(SYMBOL_KNOWLEDGE_PATH):
         return {"expiries": {}, "anomalies": []}
@@ -138,8 +154,11 @@ def load_strategy_config():
         "r": 7.0,
         "runaway_block_pct": 50.0,
         "runaway_unlock_on_reversion": True,
-        "enable_2sl_trend_freeze": False,
+        "enable_2sl_trend_freeze": True,
+        "lock_leg_after_target_win": True,
+        "post_sl_cooldown_seconds": 20,
         "realistic_paper_sl_fill": True,
+        "realistic_paper_charges": True,
         "daily_loss_limit_pct": 6.0,
         "resting_limit_entries": True,
     }
@@ -221,8 +240,11 @@ def save_live_trade(trade):
     try:
         trades = load_live_trades()
         trades.append(trade)
-        with open(TRADES_PATH, 'w') as f:
+        os.makedirs(os.path.dirname(TRADES_PATH), exist_ok=True)
+        temp_path = f"{TRADES_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(temp_path, 'w') as f:
             json.dump(trades, f, indent=2)
+        os.replace(temp_path, TRADES_PATH)
         return True
     except Exception as e:
         print(f"Error saving trade to live_trades.json: {e}")
@@ -234,6 +256,9 @@ def get_inception_summary(unrealized_pnl=0.0):
         return {
             "total_pnl": round(unrealized_pnl, 2),
             "realized_pnl": 0.0,
+            "total_charges": 0.0,
+            "net_realized_pnl": 0.0,
+            "net_total_pnl": round(unrealized_pnl, 2),
             "unrealized_pnl": round(unrealized_pnl, 2),
             "total_trades": 0,
             "winning_trades": 0,
@@ -246,7 +271,10 @@ def get_inception_summary(unrealized_pnl=0.0):
         }
     
     realized_pnl = sum(float(t.get('pnl', 0.0)) for t in trades)
+    total_charges = sum(float(t.get('charges', 0.0)) for t in trades)
+    net_realized_pnl = realized_pnl - total_charges
     total_pnl = realized_pnl + float(unrealized_pnl)
+    net_total_pnl = net_realized_pnl + float(unrealized_pnl)
     total_trades = len(trades)
     winning_trades = [t for t in trades if float(t.get('pnl', 0.0)) > 0]
     losing_trades = [t for t in trades if float(t.get('pnl', 0.0)) < 0]
@@ -265,6 +293,9 @@ def get_inception_summary(unrealized_pnl=0.0):
     return {
         "total_pnl": round(total_pnl, 2),
         "realized_pnl": round(realized_pnl, 2),
+        "total_charges": round(total_charges, 2),
+        "net_realized_pnl": round(net_realized_pnl, 2),
+        "net_total_pnl": round(net_total_pnl, 2),
         "unrealized_pnl": round(unrealized_pnl, 2),
         "total_trades": total_trades,
         "winning_trades": win_count,
@@ -308,6 +339,7 @@ class LiveManager:
         # State variables
         self.capital = 500000.0
         self.realized_pnl = 0.0
+        self.realized_charges = 0.0
         self.active_trades = []
         
         # Strategy parameters
@@ -323,8 +355,11 @@ class LiveManager:
         # Risk shields & realistic execution settings
         self.runaway_block_pct = 0.50
         self.runaway_unlock_on_reversion = True
-        self.enable_2sl_trend_freeze = False
+        self.enable_2sl_trend_freeze = True
+        self.lock_leg_after_target_win = True
+        self.post_sl_cooldown_seconds = 20
         self.realistic_paper_sl_fill = True
+        self.realistic_paper_charges = True
         self.daily_loss_limit_pct = 0.06
         self.resting_limit_entries = True
         self.last_peak_reconcile_time = 0.0
@@ -339,6 +374,7 @@ class LiveManager:
         self.logs = []
         
         # Zerodha specific fields
+        self.kite = None
         self.disruption_counter = 0
         self.feed_disrupted = False
         self.cached_expiry = None
@@ -355,6 +391,11 @@ class LiveManager:
         self.websocket_tokens = {}
         self.spot_token = None
         self.last_websocket_tick_time = None
+        self._ws_generation = 0
+        self._ws_connecting_since = 0.0
+        self._spawned_sockets = []
+        self._strikes_selected_utc = None
+        self.eod_audit_date = None
         self.circuit_breaker_tripped = False
         self._cached_broker_margins = None
         self._cached_broker_margins_time = 0.0
@@ -662,39 +703,93 @@ class LiveManager:
         else:
             state['recent_sl_times'] = clean_sl_list
 
-    def _finalize_sl_exit(self, opt_type, strike, state, exit_fill_price, current_time):
-        """Record SL exit trade, update realized PnL, clear position, and update loss cooldown trackers."""
-        pos = state.get('position')
-        if not pos:
-            return 0.0
-        lots = 2 if pos == 'SHORT_2_LOTS' else 1
-        pnl = (round(state['entry_price'], 2) - round(exit_fill_price, 2)) * lots * self.lot_size
-        self.realized_pnl += pnl
+    def _new_leg_state(self):
+        return {
+            'day_high': 0.0, 'open_premium': 0.0, 'runaway_blocked': False,
+            'consec_sl': 0, 'trend_frozen': False, 'target_win_locked': False,
+            'entry_count': 0, 'position': None, 'entry_price': 0.0,
+            'current_sl': 0.0, 'target': 0.0, 'min_price': float('inf'),
+            'unrealized': 0.0, 'strike': None, 'price': 0.0,
+            'best_bid': 0.0, 'best_ask': 0.0, 'entry_time': None,
+            'above_entry_threshold': None, 'sl_order_id': None,
+            'entry_order_id': None, 'entry_order_price': 0.0,
+            'entry_brokerage_pending': True, 'recent_sl_times': [],
+            'cooldown_until': None, 'last_sl_exit_time': None,
+            'runaway_flip_times': [], 'runaway_hold_until': None,
+        }
 
-        if pos == 'SHORT_1_LOT':
-            reason = "Trailing Stop Loss"
+    def _record_trade_slice(self, opt_type, strike, lots, entry_price, exit_price, sl_val, day_high, reason, current_time, state):
+        """Record closed trade slice with exact Zerodha F&O charges and update gross/charge ledgers."""
+        pnl = (round(float(entry_price), 2) - round(float(exit_price), 2)) * lots * self.lot_size
+        include_entry = state.get('entry_brokerage_pending', True)
+        state['entry_brokerage_pending'] = False
+        if getattr(self, 'realistic_paper_charges', True) and self.mode in ("LIVE", "LIVE_REAL"):
+            charges = calculate_zerodha_option_charges(entry_price, exit_price, lots * self.lot_size, include_entry_brokerage=include_entry)
         else:
-            reason = "Stop Loss (Shifted)" if state['current_sl'] < state['day_high'] else "Stop Loss (Initial)"
+            charges = 0.0
+        net_pnl = round(pnl - charges, 2)
+        self.realized_pnl += pnl
+        self.realized_charges = getattr(self, 'realized_charges', 0.0) + charges
 
         save_live_trade({
             "date": current_time.strftime('%Y-%m-%d'),
             "type": opt_type,
             "strike": strike,
             "lots": lots,
-            "entry_time": state['entry_time'] or "09:30:00",
-            "entry_price": round(state['entry_price'], 2),
+            "entry_time": state.get('entry_time') or "09:30:00",
+            "entry_price": round(float(entry_price), 2),
             "exit_time": current_time.strftime('%H:%M:%S'),
-            "exit_price": round(exit_fill_price, 2),
-            "sl": round(state['current_sl'], 2),
-            "day_high": round(state['day_high'], 2),
+            "exit_price": round(float(exit_price), 2),
+            "sl": round(float(sl_val), 2),
+            "day_high": round(float(day_high), 2),
             "pnl": round(pnl, 2),
+            "charges": round(charges, 2),
+            "net_pnl": net_pnl,
             "reason": reason
         })
+        return pnl, charges, net_pnl
+
+    def _check_entry_margin_ok(self, opt_type, extra_lots, current_time):
+        """Enforce identical 1.15x SPAN+Exposure pre-trade margin gate across BOTH LIVE and LIVE_REAL."""
+        if self.mode not in ("LIVE", "LIVE_REAL"):
+            return True
+        margin_req, _ = self.calculate_margins(current_time, extra_leg=opt_type, extra_lots=extra_lots)
+        if margin_req <= 0:
+            return True
+        if self.mode == "LIVE_REAL" and self.kite:
+            margins_info = self.get_live_broker_margins()
+            avail_cash = margins_info.get("available", 0.0) if margins_info else self.capital
+        else:
+            net_realized = getattr(self, 'realized_pnl', 0.0) - getattr(self, 'realized_charges', 0.0)
+            avail_cash = max(0.0, self.capital + net_realized)
+        if avail_cash < margin_req * 1.15:
+            self.add_log(f"🔴 Pre-trade Margin Check FAILED ({self.mode}): Available ₹{avail_cash:.2f} < Required ₹{margin_req * 1.15:.2f} (15% buffer). Entry Suppressed.")
+            send_telegram_alert(f"🔴 <b>MARGIN CHECK FAILED ({self.mode})</b>\nAvail: ₹{avail_cash:.2f} | Req: ₹{margin_req * 1.15:.2f}\nEntry Skipped.")
+            return False
+        return True
+
+    def _finalize_sl_exit(self, opt_type, strike, state, exit_fill_price, current_time):
+        """Record SL exit trade, update realized PnL, clear position, and update loss cooldown trackers."""
+        pos = state.get('position')
+        if not pos:
+            return 0.0
+        lots = 2 if pos == 'SHORT_2_LOTS' else 1
+
+        if pos == 'SHORT_1_LOT':
+            reason = "Trailing Stop Loss"
+        else:
+            reason = "Stop Loss (Shifted)" if state['current_sl'] < state['day_high'] else "Stop Loss (Initial)"
+
+        pnl, _, _ = self._record_trade_slice(
+            opt_type, strike, lots, state['entry_price'], exit_fill_price,
+            state['current_sl'], state['day_high'], reason, current_time, state
+        )
 
         state['position'] = None
         state['unrealized'] = 0.0
         state['above_entry_threshold'] = None
         state['sl_order_id'] = None
+        state['last_sl_exit_time'] = current_time
 
         self.add_log(f"[{reason.upper()}] {opt_type} SL hit at {exit_fill_price:.2f} (PnL: ₹{pnl:.2f})")
         send_telegram_alert(f"🛑 <b>{reason.upper()} HIT</b>\n{opt_type} {strike} Closed @ ₹{exit_fill_price:.2f}\nPnL: ₹{pnl:.2f}")
@@ -703,17 +798,28 @@ class LiveManager:
 
     def _activate_filled_entry(self, opt_type, strike, state, entry_fill_price, entry_lots, current_time):
         """Commit an entry fill into state and arm exchange-side SL-L protection in LIVE_REAL."""
+        entry_px = round_to_tick(entry_fill_price) if self.mode in ("LIVE", "LIVE_REAL") else round(entry_fill_price, 2)
+        sl_px = round_to_tick(state['day_high']) if self.mode in ("LIVE", "LIVE_REAL") else state['day_high']
+        target_px = round_to_tick(state['day_high'] * (1.0 - self.lot_1_target_pct)) if self.mode in ("LIVE", "LIVE_REAL") else (state['day_high'] * (1.0 - self.lot_1_target_pct))
+        if entry_px <= 0 or (sl_px > 0 and entry_px > sl_px):
+            self.add_log(f"🚨 [FILL-SANITY BLOCKED] {opt_type} {strike}: invalid fill ₹{entry_px:.2f} vs Day High ₹{sl_px:.2f}.")
+            record_runtime_anomaly("FILL_SANITY_BLOCKED", {"leg": opt_type, "strike": strike, "fill": entry_px, "sl": sl_px})
+            state['entry_order_id'] = None
+            state['entry_order_price'] = 0.0
+            return
+
         state['position'] = 'SHORT_1_LOT' if entry_lots == 1 else 'SHORT_2_LOTS'
-        state['entry_price'] = round(entry_fill_price, 2)
+        state['entry_price'] = entry_px
         state['entry_count'] += 1
-        state['current_sl'] = state['day_high']
-        state['target'] = state['day_high'] * (1.0 - self.lot_1_target_pct)
+        state['current_sl'] = sl_px
+        state['target'] = target_px
         state['min_price'] = state['entry_price']
         state['entry_time'] = current_time.strftime('%H:%M:%S')
         state['above_entry_threshold'] = None
         state['sl_order_id'] = None
         state['entry_order_id'] = None
         state['entry_order_price'] = 0.0
+        state['entry_brokerage_pending'] = True
 
         if self.mode == "LIVE_REAL" and self.kite:
             symbol = self.get_option_symbol(strike, opt_type, current_time)
@@ -721,14 +827,20 @@ class LiveManager:
             if sl_res and sl_res.get("order_id"):
                 state['sl_order_id'] = sl_res.get("order_id")
                 self.add_log(f"🛡️ [HARD SL ARMED] {opt_type} {strike} SL-L Order {state['sl_order_id']} active on Zerodha exchange @ ₹{round_to_tick(state['current_sl']):.2f}")
+        elif self.mode == "LIVE":
+            state['sl_order_id'] = f"SIM-SL-{opt_type}-{state['entry_count']}"
 
         self.add_log(f"[ENTRY #{state['entry_count']}] Shorted {entry_lots} Lots of {opt_type} {strike} at {state['entry_price']:.2f} (SL: {state['current_sl']:.2f} | Target: {state['target']:.2f})")
         send_telegram_alert(f"🚀 <b>ENTRY #{state['entry_count']} TRIGGERED</b>\n{opt_type} {strike} Short {entry_lots} Lots @ ₹{state['entry_price']:.2f}\nSL: ₹{state['current_sl']:.2f} | Target: ₹{state['target']:.2f}")
 
     def _cancel_resting_entry(self, opt_type, strike, state, current_time):
-        """Cancel an open resting LIMIT SELL order, or activate it if it filled right before cancel."""
+        """Cancel an open resting LIMIT SELL order (simulated or real), or activate if already filled on Zerodha."""
         ord_id = state.get('entry_order_id')
-        if not ord_id or not self.kite:
+        if not ord_id:
+            state['entry_order_id'] = None
+            state['entry_order_price'] = 0.0
+            return False
+        if str(ord_id).startswith("SIM-") or self.mode != "LIVE_REAL" or not self.kite:
             state['entry_order_id'] = None
             state['entry_order_price'] = 0.0
             return False
@@ -808,45 +920,35 @@ class LiveManager:
         current_time = self.get_current_time()
         for opt_type in ['PE', 'CE']:
             state = self.strategy_state.get(opt_type, {})
-            if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id') and state.get('strike'):
+            if state.get('entry_order_id') and state.get('strike'):
                 self._cancel_resting_entry(opt_type, state['strike'], state, current_time)
             pos = state.get('position')
             if pos and pos != 'None':
                 strike = state.get('strike')
-                qty = self.lot_size * (2 if pos == 'SHORT_2_LOTS' else 1)
-                cmp_price = state.get('price', 0.0)
+                lots_cnt = 2 if pos == 'SHORT_2_LOTS' else 1
+                qty = self.lot_size * lots_cnt
+                raw_ask = state.get('best_ask', 0.0) if self.mode == "LIVE" else 0.0
+                cmp_price = round_to_tick(raw_ask if raw_ask > 0 else state.get('price', 0.0)) if self.mode in ("LIVE", "LIVE_REAL") else state.get('price', 0.0)
                 
                 if self.mode == "LIVE_REAL" and self.kite and strike:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
                     cmp_price = self._close_position_real(symbol, qty, state, cmp_price, cancel_first=True)
                 elif state.get('sl_order_id'):
-                    self.cancel_zerodha_order(state['sl_order_id'])
+                    if self.mode == "LIVE_REAL":
+                        self.cancel_zerodha_order(state['sl_order_id'])
                     state['sl_order_id'] = None
                         
-                pnl = (round(state.get('entry_price', 0.0), 2) - round(cmp_price, 2)) * qty
-                self.realized_pnl += pnl
-                
-                trade_rec = {
-                    "date": current_time.strftime('%Y-%m-%d'),
-                    "type": opt_type,
-                    "strike": strike,
-                    "lots": 2 if pos == 'SHORT_2_LOTS' else 1,
-                    "entry_time": state.get('entry_time') or "09:30:00",
-                    "entry_price": round(state.get('entry_price', 0.0), 2),
-                    "exit_time": current_time.strftime('%H:%M:%S'),
-                    "exit_price": round(cmp_price, 2),
-                    "sl": round(state.get('current_sl', 0.0), 2),
-                    "day_high": round(state.get('day_high', 0.0), 2),
-                    "pnl": round(pnl, 2),
-                    "reason": f"Panic Exit ({reason})"
-                }
-                save_live_trade(trade_rec)
+                pnl, _, _ = self._record_trade_slice(
+                    opt_type, strike, lots_cnt, state.get('entry_price', 0.0), cmp_price,
+                    state.get('current_sl', 0.0), state.get('day_high', 0.0),
+                    f"Panic Exit ({reason})", current_time, state
+                )
                 
                 state['position'] = None
                 state['unrealized'] = 0.0
                 state['above_entry_threshold'] = None
-                self.add_log(f"✅ Emergency Closed {opt_type} {strike} position. PnL: ₹{pnl:.2f}")
-                send_telegram_alert(f"✅ <b>EMERGENCY CLOSED</b>\n{opt_type} {strike}\nPnL: ₹{pnl:.2f}\nReason: {reason}")
+                self.add_log(f"✅ Emergency Closed {opt_type} {strike} position @ ₹{cmp_price:.2f}. PnL: ₹{pnl:.2f}")
+                send_telegram_alert(f"✅ <b>EMERGENCY CLOSED</b>\n{opt_type} {strike} @ ₹{cmp_price:.2f}\nPnL: ₹{pnl:.2f}\nReason: {reason}")
                 
         self.stop()
         self.persist_state()
@@ -960,7 +1062,7 @@ class LiveManager:
             "is_real_account": (self.mode == "LIVE_REAL" and self.kite is not None),
             "utilized_margin": 0.0,
             "available_margin": round(self.capital, 2),
-            "total_account_balance": round(self.capital + self.realized_pnl, 2),
+            "total_account_balance": round(self.capital + self.realized_pnl - getattr(self, 'realized_charges', 0.0), 2),
             "max_strategy_required_margin": 0.0,
             "hedging_benefit_amount": 0.0,
             "utilization_pct": 0.0
@@ -1036,10 +1138,11 @@ class LiveManager:
                             final_m = bm.get('final', {}).get('total', 0.0)
                             initial_m = bm.get('initial', {}).get('total', 0.0)
                             if final_m > 0:
+                                net_realized = self.realized_pnl - getattr(self, 'realized_charges', 0.0)
                                 metrics["utilized_margin"] = round(final_m, 2)
                                 metrics["hedging_benefit_amount"] = round(max(0.0, initial_m - final_m), 2)
-                                metrics["available_margin"] = round(max(0.0, self.capital - final_m + self.realized_pnl), 2)
-                                metrics["total_account_balance"] = round(self.capital + self.realized_pnl, 2)
+                                metrics["available_margin"] = round(max(0.0, self.capital - final_m + net_realized), 2)
+                                metrics["total_account_balance"] = round(self.capital + net_realized, 2)
                                 metrics["utilization_pct"] = round((final_m / metrics["total_account_balance"]) * 100.0, 1)
                                 return metrics
                 except Exception as ex:
@@ -1057,8 +1160,9 @@ class LiveManager:
             else:
                 utilized = (pe_lots + ce_lots) * single_leg_margin
                 
+            net_realized = self.realized_pnl - getattr(self, 'realized_charges', 0.0)
             metrics["utilized_margin"] = round(utilized, 2)
-            metrics["total_account_balance"] = round(self.capital + self.realized_pnl, 2)
+            metrics["total_account_balance"] = round(self.capital + net_realized, 2)
             metrics["available_margin"] = round(max(0.0, metrics["total_account_balance"] - utilized), 2)
             if metrics["total_account_balance"] > 0:
                 metrics["utilization_pct"] = round((utilized / metrics["total_account_balance"]) * 100.0, 1)
@@ -1403,14 +1507,14 @@ class LiveManager:
             if not self.kite:
                 is_healthy = False
                 warnings.append("Zerodha client not connected")
-            if hasattr(current_time, 'time') and current_time.time() >= datetime.time(9, 30):
+            if hasattr(current_time, 'time') and current_time.time() >= datetime.time(9, 30, 20):
                 if pe_state.get('strike') and pe_state.get('day_high', 0.0) <= 0.0:
                     is_healthy = False
                     warnings.append(f"PE {pe_state.get('strike')} Day High is 0.00")
                 if ce_state.get('strike') and ce_state.get('day_high', 0.0) <= 0.0:
                     is_healthy = False
                     warnings.append(f"CE {ce_state.get('strike')} Day High is 0.00")
-                if len(self.websocket_tokens) < 2:
+                if pe_state.get('strike') and len(self.websocket_tokens) < 2:
                     is_healthy = False
                     warnings.append(f"Incomplete option tokens in WebSocket ({len(self.websocket_tokens)}/2)")
 
@@ -1423,6 +1527,9 @@ class LiveManager:
             "nearest_expiry": str(expiry_date) if expiry_date else None,
             "websocket_active": getattr(self, 'websocket_active', False),
             "websocket_tokens_count": len(self.websocket_tokens),
+            "active_sockets_tracked": len(getattr(self, '_spawned_sockets', [])),
+            "realized_charges": round(getattr(self, 'realized_charges', 0.0), 2),
+            "realized_net_pnl": round(self.realized_pnl - getattr(self, 'realized_charges', 0.0), 2),
             "knowledge_base_entries": len(kb.get("expiries", {})),
             "anomalies_recorded": len(kb.get("anomalies", [])),
             "pe_leg": {
@@ -1667,8 +1774,8 @@ class LiveManager:
             return None
 
     def calculate_margins(self, current_time=None, extra_leg=None, extra_lots=0):
-        pe_pos = self.strategy_state['PE']['position']
-        ce_pos = self.strategy_state['CE']['position']
+        pe_pos = self.strategy_state.get('PE', {}).get('position')
+        ce_pos = self.strategy_state.get('CE', {}).get('position')
         pe_lots = 2 if pe_pos == 'SHORT_2_LOTS' else (1 if pe_pos == 'SHORT_1_LOT' else 0)
         ce_lots = 2 if ce_pos == 'SHORT_2_LOTS' else (1 if ce_pos == 'SHORT_1_LOT' else 0)
 
@@ -1681,7 +1788,11 @@ class LiveManager:
             return 0.0, 0.0
             
         now_ts = time.time()
-        cache_key = (pe_lots, ce_lots, self.strategy_state['PE']['strike'], self.strategy_state['CE']['strike'])
+        cache_key = (
+            pe_lots, ce_lots,
+            self.strategy_state.get('PE', {}).get('strike'),
+            self.strategy_state.get('CE', {}).get('strike')
+        )
         if (self._cached_calculated_margins and 
             self._cached_calculated_margins_key == cache_key and 
             (now_ts - self._cached_calculated_margins_time < 60.0)):
@@ -1690,7 +1801,7 @@ class LiveManager:
         lot_size = self.lot_size
         
         # If Kite is active, try to fetch real-time margins from Zerodha API
-        if self.kite:
+        if getattr(self, 'kite', None):
             try:
                 if current_time is None:
                     if self.mode == "MOCK" and self.simulated_dt:
@@ -1753,6 +1864,7 @@ class LiveManager:
             self.mode = mode
             self.capital = float(capital)
             self.realized_pnl = 0.0
+            self.realized_charges = 0.0
             self.strategy_type = strategy_type
             self.strike_offset_pe = int(strike_offset_pe)
             self.strike_offset_ce = int(strike_offset_ce)
@@ -1767,12 +1879,17 @@ class LiveManager:
             config = load_strategy_config()
             self.runaway_block_pct = float(config.get('runaway_block_pct', 50.0)) / 100.0
             self.runaway_unlock_on_reversion = bool(config.get('runaway_unlock_on_reversion', True))
-            self.enable_2sl_trend_freeze = bool(config.get('enable_2sl_trend_freeze', False))
+            self.enable_2sl_trend_freeze = bool(config.get('enable_2sl_trend_freeze', True))
+            self.lock_leg_after_target_win = bool(config.get('lock_leg_after_target_win', True))
+            self.post_sl_cooldown_seconds = int(config.get('post_sl_cooldown_seconds', 20))
             self.realistic_paper_sl_fill = bool(config.get('realistic_paper_sl_fill', True))
+            self.realistic_paper_charges = bool(config.get('realistic_paper_charges', True))
             self.daily_loss_limit_pct = float(config.get('daily_loss_limit_pct', 6.0)) / 100.0
             self.resting_limit_entries = bool(config.get('resting_limit_entries', True))
             self.last_peak_reconcile_time = 0.0
             self.last_sl_sync_time = 0.0
+            self._strikes_selected_utc = None
+            self.circuit_breaker_tripped = False
             # Determine if Zerodha is configured
             api_key = config.get('kite_api_key', '')
             api_secret = config.get('kite_api_secret', '')
@@ -1790,8 +1907,8 @@ class LiveManager:
             
             # Initialize Strategy State
             self.strategy_state = {
-                'PE': {'day_high': 0.0, 'open_premium': 0.0, 'runaway_blocked': False, 'consec_sl': 0, 'trend_frozen': False, 'entry_count': 0, 'position': None, 'entry_price': 0.0, 'current_sl': 0.0, 'target': 0.0, 'min_price': float('inf'), 'unrealized': 0.0, 'strike': None, 'price': 0.0, 'entry_time': None, 'above_entry_threshold': None, 'sl_order_id': None, 'entry_order_id': None, 'entry_order_price': 0.0, 'recent_sl_times': [], 'cooldown_until': None},
-                'CE': {'day_high': 0.0, 'open_premium': 0.0, 'runaway_blocked': False, 'consec_sl': 0, 'trend_frozen': False, 'entry_count': 0, 'position': None, 'entry_price': 0.0, 'current_sl': 0.0, 'target': 0.0, 'min_price': float('inf'), 'unrealized': 0.0, 'strike': None, 'price': 0.0, 'entry_time': None, 'above_entry_threshold': None, 'sl_order_id': None, 'entry_order_id': None, 'entry_order_price': 0.0, 'recent_sl_times': [], 'cooldown_until': None}
+                'PE': self._new_leg_state(),
+                'CE': self._new_leg_state()
             }
             
             # Setup simulated clock for Mock Mode
@@ -1827,6 +1944,30 @@ class LiveManager:
         if self.thread and self.thread.is_alive() and threading.current_thread() != self.thread:
             self.thread.join(timeout=2.0)
 
+    def _teardown_websocket(self):
+        """Synchronously stop auto-reconnect and close all active/orphaned KiteTicker instances."""
+        self._ws_generation = getattr(self, '_ws_generation', 0) + 1
+        sockets = []
+        if getattr(self, 'kws', None) is not None:
+            sockets.append(self.kws)
+        for s in getattr(self, '_spawned_sockets', []):
+            if s is not None and s not in sockets:
+                sockets.append(s)
+        for ws in sockets:
+            try:
+                if hasattr(ws, 'stop_retry'):
+                    ws.stop_retry()
+            except Exception:
+                pass
+            try:
+                ws.close()
+            except Exception:
+                pass
+        self.kws = None
+        self._spawned_sockets = []
+        self.websocket_active = False
+        self._ws_connecting_since = 0.0
+
     def _stop_internal(self):
         if self.status in ["RUNNING", "FEED_DISRUPTED"]:
             self.status = "STOPPED"
@@ -1837,19 +1978,14 @@ class LiveManager:
             stop_dt = self.get_current_time()
             for opt_type in ['PE', 'CE']:
                 state = self.strategy_state.get(opt_type, {})
-                if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id') and state.get('strike'):
+                if state.get('entry_order_id') and state.get('strike'):
                     self._cancel_resting_entry(opt_type, state['strike'], state, stop_dt)
                 if state.get('position') is not None:
                     self.add_log(f"Square-off: Closed {opt_type} position on stop.")
             
-            if self.kws:
-                try:
-                    self.add_log("Disconnecting WebSocket...")
-                    self.kws.close()
-                except Exception:
-                    pass
-                self.kws = None
-            self.websocket_active = False
+            if getattr(self, 'kws', None) or getattr(self, '_spawned_sockets', []):
+                self.add_log("Disconnecting WebSocket...")
+            self._teardown_websocket()
             self.websocket_tokens = {}
             self.spot_token = None
             
@@ -2096,6 +2232,12 @@ class LiveManager:
                         leg['consec_sl'] = int(s_leg['consec_sl'] or 0)
                     if 'trend_frozen' in s_leg:
                         leg['trend_frozen'] = bool(s_leg['trend_frozen'])
+                    if 'target_win_locked' in s_leg:
+                        leg['target_win_locked'] = bool(s_leg['target_win_locked'])
+                    if s_leg.get('last_sl_exit_time'):
+                        leg['last_sl_exit_time'] = s_leg['last_sl_exit_time']
+                    if 'entry_brokerage_pending' in s_leg:
+                        leg['entry_brokerage_pending'] = bool(s_leg['entry_brokerage_pending'])
                     if s_leg.get('sl_order_id'):
                         leg['sl_order_id'] = s_leg.get('sl_order_id')
                     if s_leg.get('entry_order_id'):
@@ -2123,20 +2265,24 @@ class LiveManager:
                 today_trades = [t for t in trades if t.get('date') == target_date_str]
                 
                 if today_trades:
-                    # Overwrite realized PnL with actual sum
+                    # Overwrite realized PnL & charges with actual sum
                     self.realized_pnl = sum(t.get('pnl', 0.0) for t in today_trades)
-                    self.add_log(f"[Sync] Initialized realized PnL to actual trade log sum: ₹{self.realized_pnl:.2f}")
+                    self.realized_charges = sum(t.get('charges', 0.0) for t in today_trades)
+                    self.add_log(f"[Sync] Initialized realized PnL to actual trade log sum: ₹{self.realized_pnl:.2f} (Charges: ₹{self.realized_charges:.2f})")
                     
                     for opt_type in ['PE', 'CE']:
                         opt_trades = [t for t in today_trades if t.get('type') == opt_type]
                         if opt_trades:
                             state = self.strategy_state[opt_type]
+                            if any('Target' in t.get('reason', '') for t in opt_trades):
+                                state['target_win_locked'] = True
                             last_trade = opt_trades[-1]
                             reason = last_trade.get('reason', '')
                             if 'Target (Lot 1)' in reason:
                                 state['position'] = 'SHORT_1_LOT'
                                 state['entry_price'] = last_trade.get('entry_price', 0.0)
                                 state['entry_time'] = last_trade.get('entry_time')
+                                state['entry_brokerage_pending'] = False
                                 if state.get('day_high', 0.0) == 0.0:
                                     state['day_high'] = last_trade.get('day_high', 0.0)
                                 state['current_sl'] = last_trade.get('sl', 0.0)
@@ -2156,8 +2302,6 @@ class LiveManager:
                             # Sync the entry count (unique entry times)
                             unique_entries = len(set(t.get('entry_time') for t in opt_trades))
                             state['entry_count'] = max(state.get('entry_count', 1), unique_entries)
-            except Exception as e:
-                self.add_log(f"[Sync] Error reading live_trades.json: {e}")
 
                 # In LIVE_REAL mode, query Zerodha live positions & orders to reconcile broker-truth
                 if self.mode == "LIVE_REAL" and self.kite:
@@ -2211,7 +2355,7 @@ class LiveManager:
                     if state['position'] == 'SHORT_1_LOT':
                         state['current_sl'] = get_trailed_sl(state['min_price'], state['day_high'])
                     elif state['position'] == 'SHORT_2_LOTS':
-                        state['target'] = state['day_high'] * (1.0 - self.lot_1_target_pct)
+                        state['target'] = round_to_tick(state['day_high'] * (1.0 - self.lot_1_target_pct)) if self.mode in ("LIVE", "LIVE_REAL") else state['day_high'] * (1.0 - self.lot_1_target_pct)
                         if state['min_price'] <= state['day_high'] * 0.7:
                             state['current_sl'] = state['day_high'] * 0.9
                         else:
@@ -2244,6 +2388,7 @@ class LiveManager:
         """
         Evaluate Runaway +50% Premium Shield strictly against live LTP (o_price), never stale cumulative ohlc.high,
         with autonomous oscillation detection & silent 15-minute cooldown protection.
+        Always resets above_entry_threshold on lock/unlock to prevent phantom limit fills far below target_entry.
         """
         hold_until = state.get('runaway_hold_until')
         if hold_until:
@@ -2253,6 +2398,7 @@ class LiveManager:
             state['runaway_hold_until'] = None
             state['runaway_blocked'] = False
             state['runaway_flip_times'] = []
+            state['above_entry_threshold'] = False
             self.add_log(f"🟢 [RUNAWAY HOLD EXPIRED] {opt_type} {strike} oscillation hold ended. Resuming entry watch.")
 
         runaway_pct = getattr(self, 'runaway_block_pct', 0.0)
@@ -2268,12 +2414,14 @@ class LiveManager:
         toggled = False
         if not state.get('runaway_blocked', False) and o_price >= runaway_thresh:
             state['runaway_blocked'] = True
+            state['above_entry_threshold'] = False
             toggled = True
             self.add_log(f"🛡️ [RUNAWAY SHIELD] {opt_type} {strike} surged +{runaway_pct*100:.0f}%+ vs open (₹{open_px:.2f} -> ₹{o_price:.2f}). Entries paused until reversion.")
         elif state.get('runaway_blocked', False) and getattr(self, 'runaway_unlock_on_reversion', True) and o_price <= open_px:
             state['runaway_blocked'] = False
+            state['above_entry_threshold'] = False
             toggled = True
-            self.add_log(f"🟢 [RUNAWAY UNLOCKED] {opt_type} {strike} reverted <= open (₹{o_price:.2f} <= ₹{open_px:.2f}). Resuming entry watch.")
+            self.add_log(f"🟢 [RUNAWAY UNLOCKED] {opt_type} {strike} reverted <= open (₹{o_price:.2f} <= ₹{open_px:.2f}). Requiring fresh rebound above entry level.")
 
         if toggled:
             flips = []
@@ -2286,6 +2434,7 @@ class LiveManager:
                 state['runaway_blocked'] = True
                 state['runaway_hold_until'] = current_time + datetime.timedelta(minutes=15)
                 state['runaway_flip_times'] = []
+                state['above_entry_threshold'] = False
                 hold_str = state['runaway_hold_until'].strftime('%H:%M:%S')
                 self.add_log(f"🛡️ [AUTO-HEAL OSCILLATION] {opt_type} {strike} toggled Runaway Shield 4+ times in 60s. Holding entries silently until {hold_str}.")
                 record_runtime_anomaly("RUNAWAY_OSCILLATION_HEALED", {"leg": opt_type, "strike": strike, "open_premium": round(open_px, 2), "price": round(o_price, 2)})
@@ -2293,6 +2442,17 @@ class LiveManager:
                 state['runaway_flip_times'] = flips
 
         return bool(state.get('runaway_blocked', False))
+
+    def _calc_paper_sl_fill(self, state, o_price, current_sl):
+        """Calculate realistic virtual SL exit price using live best_ask (depth) or LTP + 0.05 tick rounding."""
+        ticked_sl = round_to_tick(current_sl) if self.mode in ("LIVE", "LIVE_REAL") else current_sl
+        if self.mode != "LIVE":
+            return ticked_sl
+        raw_ask = float(state.get('best_ask', 0.0) or 0.0)
+        eff_px = raw_ask if raw_ask > 0 else o_price
+        if getattr(self, 'realistic_paper_sl_fill', True) and eff_px > current_sl:
+            return round_to_tick(eff_px)
+        return ticked_sl
 
     def _evaluate_strategy_for_leg(self, opt_type, o_price, o_high, o_low, current_time):
         state = self.strategy_state[opt_type]
@@ -2304,43 +2464,26 @@ class LiveManager:
         
         # 15:15 Square-off
         if t_time >= datetime.time(15, 15):
-            if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id'):
+            if state.get('entry_order_id'):
                 self._cancel_resting_entry(opt_type, strike, state, current_time)
             if state['position'] is not None:
-                pnl = 0.0
                 lots_closed = 2 if state['position'] == 'SHORT_2_LOTS' else 1
-                exit_price = o_price
+                raw_ask = float(state.get('best_ask', 0.0) or 0.0) if self.mode == "LIVE" else 0.0
+                exit_price = round_to_tick(raw_ask if raw_ask > 0 else o_price) if self.mode in ("LIVE", "LIVE_REAL") else o_price
                 
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
                     exit_price = self._close_position_real(symbol, lots_closed * self.lot_size, state, exit_price, cancel_first=True)
                 elif state.get('sl_order_id'):
-                    self.cancel_zerodha_order(state['sl_order_id'])
+                    if self.mode == "LIVE_REAL":
+                        self.cancel_zerodha_order(state['sl_order_id'])
                     state['sl_order_id'] = None
                         
-                if state['position'] == 'SHORT_2_LOTS':
-                    pnl = (round(state['entry_price'], 2) - round(exit_price, 2)) * 2 * self.lot_size
-                    self.add_log(f"[SQUARE-OFF] Closed {opt_type} {strike} Short 2 Lots at {exit_price:.2f} (PnL: +₹{pnl:.2f})")
-                elif state['position'] == 'SHORT_1_LOT':
-                    pnl = (round(state['entry_price'], 2) - round(exit_price, 2)) * self.lot_size
-                    self.add_log(f"[SQUARE-OFF] Closed {opt_type} {strike} Short 1 Lot at {exit_price:.2f} (PnL: +₹{pnl:.2f})")
-                self.realized_pnl += pnl
-                
-                trade_rec = {
-                    "date": current_time.strftime('%Y-%m-%d'),
-                    "type": opt_type,
-                    "strike": strike,
-                    "lots": lots_closed,
-                    "entry_time": state['entry_time'] or "09:30:00",
-                    "entry_price": round(state['entry_price'], 2),
-                    "exit_time": current_time.strftime('%H:%M:%S'),
-                    "exit_price": round(exit_price, 2),
-                    "sl": round(state['current_sl'], 2),
-                    "day_high": round(state['day_high'], 2),
-                    "pnl": round(pnl, 2),
-                    "reason": "Square-off (15:15)"
-                }
-                save_live_trade(trade_rec)
+                pnl, _, _ = self._record_trade_slice(
+                    opt_type, strike, lots_closed, state['entry_price'], exit_price,
+                    state['current_sl'], state['day_high'], "Square-off (15:15)", current_time, state
+                )
+                self.add_log(f"[SQUARE-OFF] Closed {opt_type} {strike} Short {lots_closed} Lot(s) at {exit_price:.2f} (PnL: ₹{pnl:+.2f})")
                 send_telegram_alert(f"⏰ <b>15:15 SQUARE-OFF</b>\n{opt_type} {strike} ({lots_closed} Lots)\nExit Price: ₹{exit_price:.2f}\nPnL: ₹{pnl:.2f}")
                 
                 state['position'] = None
@@ -2351,52 +2494,52 @@ class LiveManager:
             
         # Position Logic
         if state['position'] is None:
-            if getattr(self, 'feed_disrupted', False) or getattr(self, 'circuit_breaker_tripped', False) or state.get('trend_frozen', False):
-                if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id'):
+            win_locked = bool(getattr(self, 'lock_leg_after_target_win', True) and state.get('target_win_locked', False))
+            if getattr(self, 'feed_disrupted', False) or getattr(self, 'circuit_breaker_tripped', False) or state.get('trend_frozen', False) or win_locked:
+                if state.get('entry_order_id'):
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
                 return
 
             # Dynamic Runaway Premium Shield & Reversion Unlock (live LTP only + oscillation protection)
             if self._evaluate_runaway_shield(opt_type, strike, state, o_price, current_time):
-                if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id'):
+                if state.get('entry_order_id'):
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
                 return
                 
-            # Recommendation 2: Cooldown Circuit Breaker Check
+            # Recommendation 2: Cooldown Circuit Breaker Check (45m on 3 SLs)
             cooldown_until = state.get('cooldown_until')
             if cooldown_until:
-                if isinstance(cooldown_until, str):
-                    try:
-                        cooldown_until_dt = datetime.datetime.fromisoformat(cooldown_until)
-                    except Exception:
-                        cooldown_until_dt = None
-                else:
-                    cooldown_until_dt = cooldown_until
-                
+                cooldown_until_dt = self._normalize_dt_tz(cooldown_until, current_time)
                 if cooldown_until_dt:
-                    if hasattr(current_time, 'tzinfo') and current_time.tzinfo is not None and cooldown_until_dt.tzinfo is None:
-                        cooldown_until_dt = current_time.tzinfo.localize(cooldown_until_dt)
-                    elif hasattr(current_time, 'tzinfo') and current_time.tzinfo is None and cooldown_until_dt.tzinfo is not None:
-                        cooldown_until_dt = cooldown_until_dt.replace(tzinfo=None)
-
                     if current_time < cooldown_until_dt:
-                        if self.mode == "LIVE_REAL" and self.kite and state.get('entry_order_id'):
+                        if state.get('entry_order_id'):
                             self._cancel_resting_entry(opt_type, strike, state, current_time)
                         return
                     else:
-                        # Cooldown period completed
                         state['cooldown_until'] = None
                         self.add_log(f"🟢 [COOLDOWN EXPIRED] {opt_type} 45-minute cooling period ended. Resuming trade evaluation.")
                         send_telegram_alert(f"🟢 <b>COOLDOWN EXPIRED</b>\n{opt_type} cooling period ended. Resuming trade evaluation.")
 
-            target_entry = state['day_high'] * (1.0 - self.entry_discount)
+            # Post-SL Micro-Whipsaw Guard (default 20s): blocks instant 2s-4s re-entries at the same stopped level
+            sl_cd_sec = int(getattr(self, 'post_sl_cooldown_seconds', 20) or 0)
+            last_sl_dt = self._normalize_dt_tz(state.get('last_sl_exit_time'), current_time)
+            if sl_cd_sec > 0 and last_sl_dt and hasattr(current_time, '__sub__'):
+                if (current_time - last_sl_dt).total_seconds() < sl_cd_sec:
+                    if state.get('entry_order_id'):
+                        self._cancel_resting_entry(opt_type, strike, state, current_time)
+                    return
+
+            raw_target_entry = state['day_high'] * (1.0 - self.entry_discount)
+            target_entry = round_to_tick(raw_target_entry) if self.mode in ("LIVE", "LIVE_REAL") else raw_target_entry
             
             # Option A: Initial Entry Grace Band
+            grace_triggered_now = False
             if state.get('above_entry_threshold') is None:
                 if o_price > 0:
                     grace_lower_bound = state['day_high'] * (1.0 - (self.entry_discount + 0.05))
                     if state.get('entry_count', 0) == 0 and grace_lower_bound <= o_price <= target_entry:
                         state['above_entry_threshold'] = True
+                        grace_triggered_now = True
                         self.add_log(f"🎯 [GRACE BAND ACTIVE] {opt_type} {strike} opened at ₹{o_price:.2f} within 5% grace band [{grace_lower_bound:.2f} - {target_entry:.2f}]. Enabling immediate entry.")
                     else:
                         state['above_entry_threshold'] = (o_price > target_entry)
@@ -2404,8 +2547,9 @@ class LiveManager:
                 state['above_entry_threshold'] = True
                 
             if state['entry_count'] < self.max_reentries:
-                desired_limit = round_to_tick(target_entry)
+                desired_limit = round_to_tick(raw_target_entry)
                 is_resting_real = (self.mode == "LIVE_REAL" and self.kite is not None and getattr(self, 'resting_limit_entries', True))
+                is_resting_sim = (self.mode == "LIVE" and getattr(self, 'resting_limit_entries', True))
 
                 if is_resting_real and state.get('above_entry_threshold', False) and desired_limit > 0 and o_price > 0:
                     existing_id = state.get('entry_order_id')
@@ -2431,10 +2575,7 @@ class LiveManager:
                                     return
                         return
                     elif o_price > target_entry:
-                        margin_req, _ = self.calculate_margins(current_time, extra_leg=opt_type, extra_lots=2)
-                        margins_info = self.get_live_broker_margins()
-                        avail_cash = margins_info.get("available", 0.0) if margins_info else self.capital
-                        if avail_cash >= margin_req * 1.15:
+                        if self._check_entry_margin_ok(opt_type, 2, current_time):
                             symbol = self.get_option_symbol(strike, opt_type, current_time)
                             res = self.place_zerodha_order(symbol, "SELL", 2 * self.lot_size, order_type="LIMIT", price=desired_limit, wait_polls=0)
                             if res and res.get("order_id"):
@@ -2443,21 +2584,38 @@ class LiveManager:
                                 self.add_log(f"📌 [RESTING LIMIT ARMED] {opt_type} {strike} LIMIT SELL 2 Lots @ ₹{desired_limit:.2f} (Order {res['order_id']})")
                         return
 
+                if is_resting_sim and state.get('above_entry_threshold', False) and desired_limit > 0 and o_price > 0:
+                    existing_id = state.get('entry_order_id')
+                    if existing_id and str(existing_id).startswith("SIM-"):
+                        armed_px = state.get('entry_order_price', desired_limit)
+                        if o_price <= armed_px:
+                            self._activate_filled_entry(opt_type, strike, state, armed_px, 2, current_time)
+                            return
+                        elif abs(desired_limit - armed_px) >= 0.05 and o_price > desired_limit:
+                            state['entry_order_price'] = desired_limit
+                            self.add_log(f"🔄 [SIM RESTING LIMIT UPDATED] {opt_type} {strike} -> ₹{desired_limit:.2f}")
+                        return
+                    elif o_price > target_entry:
+                        if self._check_entry_margin_ok(opt_type, 2, current_time):
+                            state['entry_order_id'] = f"SIM-{opt_type}-{state['entry_count'] + 1}"
+                            state['entry_order_price'] = desired_limit
+                            self.add_log(f"📌 [SIM RESTING LIMIT ARMED] {opt_type} {strike} LIMIT SELL 2 Lots @ ₹{desired_limit:.2f} (Order {state['entry_order_id']})")
+                        return
+
                 if o_price <= target_entry and o_price > 0 and state.get('above_entry_threshold', False):
-                    # Recommendation 1: Limit Order Fill Capping
-                    entry_fill_price = round(target_entry, 2)
+                    raw_bid = float(state.get('best_bid', 0.0) or 0.0) if self.mode in ("LIVE", "LIVE_REAL") else 0.0
+                    mkt_bid = round_to_tick(raw_bid if raw_bid > 0 else o_price) if self.mode in ("LIVE", "LIVE_REAL") else round(o_price, 2)
+                    if grace_triggered_now:
+                        # Grace Band opened <= target_entry: fill/place at actual market price (1:1 parity across LIVE & LIVE_REAL)
+                        entry_fill_price = min(desired_limit, mkt_bid) if desired_limit > 0 else mkt_bid
+                    else:
+                        entry_fill_price = desired_limit if self.mode in ("LIVE", "LIVE_REAL") else round(target_entry, 2)
                     entry_lots = 2
 
+                    if not self._check_entry_margin_ok(opt_type, 2, current_time):
+                        return
+
                     if self.mode == "LIVE_REAL" and self.kite:
-                        # Prospective Pre-trade Margin Verification (includes the new leg)
-                        margin_req, _ = self.calculate_margins(current_time, extra_leg=opt_type, extra_lots=2)
-                        margins_info = self.get_live_broker_margins()
-                        avail_cash = margins_info.get("available", 0.0) if margins_info else self.capital
-                        if avail_cash < margin_req * 1.15:
-                            self.add_log(f"🔴 Pre-trade Margin Check FAILED: Available Cash ₹{avail_cash:.2f} < Required ₹{margin_req * 1.15:.2f} (15% buffer). Entry Suppressed.")
-                            send_telegram_alert(f"🔴 <b>MARGIN CHECK FAILED</b>\nAvail: ₹{avail_cash:.2f} | Req: ₹{margin_req * 1.15:.2f}\nEntry Skipped.")
-                            return
-                            
                         symbol = self.get_option_symbol(strike, opt_type, current_time)
                         res = self.place_zerodha_order(symbol, "SELL", 2 * self.lot_size, order_type="LIMIT", price=entry_fill_price)
                         outcome, filled_qty, filled_px = self._resolve_entry_order_real(res, 2 * self.lot_size)
@@ -2465,7 +2623,7 @@ class LiveManager:
                             self.add_log(f"🔴 Real Entry Order not filled ({res.get('status') if res else 'ERROR'}). Position skipped.")
                             return
                         if filled_px > 0:
-                            entry_fill_price = round(filled_px, 2)
+                            entry_fill_price = round_to_tick(filled_px)
                         if outcome == "PARTIAL":
                             if filled_qty == self.lot_size:
                                 entry_lots = 1
@@ -2482,10 +2640,8 @@ class LiveManager:
             state['unrealized'] = (state['entry_price'] - o_price) * 2 * self.lot_size
             
             old_sl = state['current_sl']
-            if state['min_price'] <= state['day_high'] * 0.7:
-                new_sl = state['day_high'] * 0.9
-            else:
-                new_sl = state['day_high']
+            raw_new_sl = state['day_high'] * 0.9 if state['min_price'] <= state['day_high'] * 0.7 else state['day_high']
+            new_sl = round_to_tick(raw_new_sl) if self.mode in ("LIVE", "LIVE_REAL") else raw_new_sl
 
             if new_sl != old_sl:
                 state['current_sl'] = new_sl
@@ -2494,10 +2650,7 @@ class LiveManager:
                 
             # Check SL
             if o_price >= state['current_sl']:
-                if self.mode == "LIVE" and getattr(self, 'realistic_paper_sl_fill', True) and o_price > state['current_sl']:
-                    exit_fill_price = round(o_price, 2)
-                else:
-                    exit_fill_price = state['current_sl']
+                exit_fill_price = self._calc_paper_sl_fill(state, o_price, state['current_sl'])
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
                     exit_fill_price = self._close_position_real(symbol, 2 * self.lot_size, state, exit_fill_price, cancel_first=False)
@@ -2506,7 +2659,11 @@ class LiveManager:
                 
             # Check Target Lot 1
             elif o_price <= state['target']:
-                exit_fill_price = state['target']
+                raw_ask = float(state.get('best_ask', 0.0) or 0.0) if self.mode == "LIVE" else 0.0
+                if self.mode == "LIVE" and raw_ask > 0:
+                    exit_fill_price = round_to_tick(raw_ask)
+                else:
+                    exit_fill_price = round_to_tick(state['target']) if self.mode in ("LIVE", "LIVE_REAL") else state['target']
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
                     res = self.place_zerodha_order(symbol, "BUY", 1 * self.lot_size, order_type="MARKET")
@@ -2516,32 +2673,21 @@ class LiveManager:
                     if res.get("filled_price", 0) > 0:
                         exit_fill_price = res["filled_price"]
                         
-                pnl = (round(state['entry_price'], 2) - round(exit_fill_price, 2)) * self.lot_size
-                self.realized_pnl += pnl
+                pnl, _, _ = self._record_trade_slice(
+                    opt_type, strike, 1, state['entry_price'], exit_fill_price,
+                    state['day_high'], state['day_high'], "Target (Lot 1)", current_time, state
+                )
                 
-                trade_rec = {
-                    "date": current_time.strftime('%Y-%m-%d'),
-                    "type": opt_type,
-                    "strike": strike,
-                    "lots": 1,
-                    "entry_time": state['entry_time'] or "09:30:00",
-                    "entry_price": round(state['entry_price'], 2),
-                    "exit_time": current_time.strftime('%H:%M:%S'),
-                    "exit_price": round(exit_fill_price, 2),
-                    "sl": round(state['day_high'], 2),
-                    "day_high": round(state['day_high'], 2),
-                    "pnl": round(pnl, 2),
-                    "reason": "Target (Lot 1)"
-                }
-                save_live_trade(trade_rec)
-                
-                # Reset consecutive loss tracking when profit target is hit
+                # Reset consecutive loss tracking when profit target is hit & lock leg for 1-Win-Done if enabled
                 state['consec_sl'] = 0
                 state['recent_sl_times'] = []
+                if getattr(self, 'lock_leg_after_target_win', True):
+                    state['target_win_locked'] = True
                 
                 state['position'] = 'SHORT_1_LOT'
                 state['unrealized'] = (state['entry_price'] - o_price) * self.lot_size
-                state['current_sl'] = get_trailed_sl(state['min_price'], state['day_high'])
+                trailed = get_trailed_sl(state['min_price'], state['day_high'])
+                state['current_sl'] = round_to_tick(trailed) if self.mode in ("LIVE", "LIVE_REAL") else trailed
 
                 # Modify (or cancel+replace) existing exchange SL-L order to protect remaining 1 Lot
                 self._sync_exchange_sl_order(opt_type, strike, 1 * self.lot_size, state['current_sl'], current_time, state)
@@ -2551,7 +2697,8 @@ class LiveManager:
                 
         elif state['position'] == 'SHORT_1_LOT':
             state['min_price'] = min(state['min_price'], o_price)
-            new_sl = get_trailed_sl(state['min_price'], state['day_high'])
+            trailed = get_trailed_sl(state['min_price'], state['day_high'])
+            new_sl = round_to_tick(trailed) if self.mode in ("LIVE", "LIVE_REAL") else trailed
             if new_sl < state['current_sl']:
                 state['current_sl'] = new_sl
                 if not self._sync_exchange_sl_order(opt_type, strike, 1 * self.lot_size, new_sl, current_time, state):
@@ -2561,10 +2708,7 @@ class LiveManager:
             
             # Check Trailing SL
             if o_price >= state['current_sl']:
-                if self.mode == "LIVE" and getattr(self, 'realistic_paper_sl_fill', True) and o_price > state['current_sl']:
-                    exit_fill_price = round(o_price, 2)
-                else:
-                    exit_fill_price = state['current_sl']
+                exit_fill_price = self._calc_paper_sl_fill(state, o_price, state['current_sl'])
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
                     exit_fill_price = self._close_position_real(symbol, 1 * self.lot_size, state, exit_fill_price, cancel_first=False)
@@ -2609,18 +2753,56 @@ class LiveManager:
                     st['day_high'] = ex_high
                     self.add_log(f"🔧 [PEAK HEALED] {opt_type} {st['strike']} Day High X synchronized to exchange OHLC: ₹{old_x:.2f} -> ₹{ex_high:.2f}")
 
+    @staticmethod
+    def _extract_depth_top(payload):
+        """Extract best bid and best ask prices from Zerodha MODE_FULL depth if present."""
+        depth = payload.get("depth") if isinstance(payload, dict) else None
+        if not isinstance(depth, dict):
+            return 0.0, 0.0
+        buys = depth.get("buy") or []
+        sells = depth.get("sell") or []
+        bid = float(buys[0].get("price", 0.0) or 0.0) if buys and isinstance(buys[0], dict) else 0.0
+        ask = float(sells[0].get("price", 0.0) or 0.0) if sells and isinstance(sells[0], dict) else 0.0
+        return bid, ask
+
     def _start_websocket(self):
-        if not self.kite:
+        with self.lock:
+            return self._start_websocket_locked()
+
+    def _start_websocket_locked(self):
+        if not self.kite or self.status not in ("RUNNING", "FEED_DISRUPTED"):
             return
-            
+        now_mono = time.time()
+        # Prevent duplicate parallel WebSocket connects during handshake (e.g., 09:30 race)
+        if self.kws is not None:
+            if getattr(self, 'websocket_active', False) or (now_mono - getattr(self, '_ws_connecting_since', 0.0)) < 10.0:
+                return
+        self._teardown_websocket()
+
         try:
             self.add_log("Starting Zerodha WebSocket connection...")
             from kiteconnect import KiteTicker
-            self.kws = KiteTicker(self.kite.api_key, self.kite.access_token)
+            ws = KiteTicker(self.kite.api_key, self.kite.access_token)
+            my_gen = self._ws_generation
+            self.kws = ws
+            self._ws_connecting_since = now_mono
+            self._spawned_sockets.append(ws)
             
-            # Define callbacks
-            def on_ticks(ws, ticks):
+            # Define generation-guarded callbacks so orphaned sockets self-terminate cleanly
+            def _is_stale(sock):
+                return (my_gen != self._ws_generation) or (self.kws is not sock) or (self.status == "STOPPED")
+
+            def on_ticks(sock, ticks):
+                if _is_stale(sock):
+                    try:
+                        if hasattr(sock, 'stop_retry'): sock.stop_retry()
+                        sock.close()
+                    except Exception:
+                        pass
+                    return
                 with self.lock:
+                    if _is_stale(sock):
+                        return
                     self.last_websocket_tick_time = datetime.datetime.now(datetime.timezone.utc)
                     current_time = self.get_current_time()
                     
@@ -2642,6 +2824,11 @@ class LiveManager:
                             state = self.strategy_state[opt_type]
                             
                             state['price'] = ltp
+                            bid_p, ask_p = self._extract_depth_top(tick)
+                            if bid_p > 0:
+                                state['best_bid'] = bid_p
+                            if ask_p > 0:
+                                state['best_ask'] = ask_p
                             high_val = tick.get("ohlc", {}).get("high", ltp)
                             low_val = tick.get("ohlc", {}).get("low", ltp)
                             
@@ -2650,11 +2837,18 @@ class LiveManager:
                                 
                             self._evaluate_strategy_for_leg(opt_type, ltp, high_val, low_val, current_time)
                             
-            def on_connect(ws, response):
-                self.add_log("Zerodha WebSocket connected.")
+            def on_connect(sock, response):
                 with self.lock:
+                    if _is_stale(sock):
+                        try:
+                            if hasattr(sock, 'stop_retry'): sock.stop_retry()
+                            sock.close()
+                        except Exception:
+                            pass
+                        return
+                    self.add_log("Zerodha WebSocket connected.")
                     self.websocket_active = True
-                    # Subscribe to tokens
+                    self._ws_connecting_since = 0.0
                     tokens_to_sub = []
                     if self.spot_token:
                         tokens_to_sub.append(self.spot_token)
@@ -2663,35 +2857,51 @@ class LiveManager:
                         
                     if tokens_to_sub:
                         self.add_log(f"Subscribing to WebSocket tokens: {tokens_to_sub}")
-                        ws.subscribe(tokens_to_sub)
-                        ws.set_mode(ws.MODE_FULL, tokens_to_sub)
+                        sock.subscribe(tokens_to_sub)
+                        sock.set_mode(sock.MODE_FULL, tokens_to_sub)
                         
-            def on_close(ws, code, reason):
-                self.add_log(f"Zerodha WebSocket disconnected: {code} - {reason}")
+            def on_close(sock, code, reason):
                 with self.lock:
+                    if _is_stale(sock):
+                        return
+                    self.add_log(f"Zerodha WebSocket disconnected: {code} - {reason}")
                     self.websocket_active = False
                     
-            def on_reconnect(ws, attempts_count):
+            def on_reconnect(sock, attempts_count):
+                if _is_stale(sock):
+                    try:
+                        if hasattr(sock, 'stop_retry'): sock.stop_retry()
+                        sock.close()
+                    except Exception:
+                        pass
+                    return
                 self.add_log(f"Zerodha WebSocket reconnecting (attempt {attempts_count})...")
                 
-            def on_error(ws, code, reason):
+            def on_error(sock, code, reason):
+                if _is_stale(sock):
+                    try:
+                        if hasattr(sock, 'stop_retry'): sock.stop_retry()
+                    except Exception:
+                        pass
+                    return
                 print(f"Zerodha WebSocket notice: {code} - {reason}")
                 
-            self.kws.on_ticks = on_ticks
-            self.kws.on_connect = on_connect
-            self.kws.on_close = on_close
-            self.kws.on_reconnect = on_reconnect
-            self.kws.on_error = on_error
+            ws.on_ticks = on_ticks
+            ws.on_connect = on_connect
+            ws.on_close = on_close
+            ws.on_reconnect = on_reconnect
+            ws.on_error = on_error
             
             # Start in a separate daemon thread
-            self.kws.connect(threaded=True)
+            ws.connect(threaded=True)
         except Exception as e:
             self.add_log(f"Failed to start WebSocket: {e}")
             self.websocket_active = False
+            self._ws_connecting_since = 0.0
 
     def _resolve_and_subscribe_tokens(self, current_time):
-        # Resolve tokens from quote
-        if not self.kite:
+        # Resolve tokens from quote (never acquire KiteTicker lock across HTTP quote call)
+        if not self.kite or self.status not in ("RUNNING", "FEED_DISRUPTED"):
             return
             
         pe_strike = self.strategy_state['PE']['strike']
@@ -2709,45 +2919,45 @@ class LiveManager:
         try:
             quotes = self.kite.quote(symbols)
             
-            # Get Spot Token
-            spot_q = quotes.get("NSE:NIFTY 50", {})
-            self.spot_token = spot_q.get("instrument_token")
-            
-            # Clear previous tokens
-            self.websocket_tokens = {}
-            
-            pe_tok = None
-            if pe_symbol and pe_symbol in quotes:
-                pe_q = quotes[pe_symbol]
-                pe_tok = pe_q.get("instrument_token")
-                if pe_tok:
-                    self.websocket_tokens[pe_tok] = {"opt_type": "PE", "symbol": pe_symbol}
-                    
-            ce_tok = None
-            if ce_symbol and ce_symbol in quotes:
-                ce_q = quotes[ce_symbol]
-                ce_tok = ce_q.get("instrument_token")
-                if ce_tok:
-                    self.websocket_tokens[ce_tok] = {"opt_type": "CE", "symbol": ce_symbol}
-                    
-            self.add_log(f"Resolved tokens for WebSocket: Spot={self.spot_token} | PE={pe_strike} ({pe_symbol} -> {pe_tok}) | CE={ce_strike} ({ce_symbol} -> {ce_tok})")
-            
-            if not self.websocket_tokens:
-                self.add_log(f"⚠️ Warning: No option tokens resolved for WebSocket. PE={pe_symbol}, CE={ce_symbol}")
-            
-            # Connect or update subscription
-            if self.kws and self.kws.is_connected():
-                # Re-subscribe dynamically
-                tokens_to_sub = []
-                if self.spot_token:
-                    tokens_to_sub.append(self.spot_token)
-                for tok in self.websocket_tokens.keys():
-                    tokens_to_sub.append(tok)
-                if tokens_to_sub:
-                    self.kws.subscribe(tokens_to_sub)
-                    self.kws.set_mode(self.kws.MODE_FULL, tokens_to_sub)
-            else:
-                self._start_websocket()
+            with self.lock:
+                # Get Spot Token
+                spot_q = quotes.get("NSE:NIFTY 50", {})
+                self.spot_token = spot_q.get("instrument_token")
+                
+                # Clear previous tokens
+                self.websocket_tokens = {}
+                
+                pe_tok = None
+                if pe_symbol and pe_symbol in quotes:
+                    pe_q = quotes[pe_symbol]
+                    pe_tok = pe_q.get("instrument_token")
+                    if pe_tok:
+                        self.websocket_tokens[pe_tok] = {"opt_type": "PE", "symbol": pe_symbol}
+                        
+                ce_tok = None
+                if ce_symbol and ce_symbol in quotes:
+                    ce_q = quotes[ce_symbol]
+                    ce_tok = ce_q.get("instrument_token")
+                    if ce_tok:
+                        self.websocket_tokens[ce_tok] = {"opt_type": "CE", "symbol": ce_symbol}
+                        
+                self.add_log(f"Resolved tokens for WebSocket: Spot={self.spot_token} | PE={pe_strike} ({pe_symbol} -> {pe_tok}) | CE={ce_strike} ({ce_symbol} -> {ce_tok})")
+                
+                if not self.websocket_tokens:
+                    self.add_log(f"⚠️ Warning: No option tokens resolved for WebSocket. PE={pe_symbol}, CE={ce_symbol}")
+                
+                # Connect or update subscription cleanly under singleton guard
+                if self.kws and self.kws.is_connected():
+                    tokens_to_sub = []
+                    if self.spot_token:
+                        tokens_to_sub.append(self.spot_token)
+                    for tok in self.websocket_tokens.keys():
+                        tokens_to_sub.append(tok)
+                    if tokens_to_sub:
+                        self.kws.subscribe(tokens_to_sub)
+                        self.kws.set_mode(self.kws.MODE_FULL, tokens_to_sub)
+                else:
+                    self._start_websocket_locked()
         except Exception as e:
             self.add_log(f"Error resolving tokens for WebSocket: {e}")
 
@@ -2879,9 +3089,15 @@ class LiveManager:
                                 pe_price = pe_quote.get("last_price", 0.0)
                                 pe_high = pe_quote.get("ohlc", {}).get("high", pe_price)
                                 pe_low = pe_quote.get("ohlc", {}).get("low", pe_price)
+                                bid_p, ask_p = self._extract_depth_top(pe_quote)
+                                if bid_p > 0: self.strategy_state['PE']['best_bid'] = bid_p
+                                if ask_p > 0: self.strategy_state['PE']['best_ask'] = ask_p
                             if ce_symbol and ce_symbol in quotes:
                                 ce_quote = quotes[ce_symbol]
                                 ce_price = ce_quote.get("last_price", 0.0)
+                                bid_c, ask_c = self._extract_depth_top(ce_quote)
+                                if bid_c > 0: self.strategy_state['CE']['best_bid'] = bid_c
+                                if ask_c > 0: self.strategy_state['CE']['best_ask'] = ask_c
                                 ce_high = ce_quote.get("ohlc", {}).get("high", ce_price)
                                 ce_low = ce_quote.get("ohlc", {}).get("low", ce_price)
                                 
@@ -2988,7 +3204,8 @@ class LiveManager:
                         state['runaway_blocked'] = False
                         state['consec_sl'] = 0
                         state['trend_frozen'] = False
-                        target_entry = state['day_high'] * (1.0 - self.entry_discount)
+                        state['target_win_locked'] = False
+                        target_entry = round_to_tick(state['day_high'] * (1.0 - self.entry_discount)) if self.mode in ("LIVE", "LIVE_REAL") else (state['day_high'] * (1.0 - self.entry_discount))
                         if state['price'] > 0:
                             grace_lower_bound = state['day_high'] * (1.0 - (self.entry_discount + 0.05))
                             if state.get('entry_count', 0) == 0 and grace_lower_bound <= state['price'] <= target_entry:
@@ -2999,6 +3216,7 @@ class LiveManager:
                         else:
                             state['above_entry_threshold'] = None
                             
+                    self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
                     if self.mode in ["LIVE", "LIVE_REAL"]:
                         self._resolve_and_subscribe_tokens(current_time)
                 
@@ -3008,19 +3226,15 @@ class LiveManager:
                     if t_time >= datetime.time(9, 30) and t_time < datetime.time(15, 15):
                         self._reconcile_peak_x_from_exchange(current_time)
                         self._sync_active_sl_orders(current_time)
+                    elif self.mode in ["LIVE", "LIVE_REAL"] and t_time >= datetime.time(15, 25):
+                        self._run_eod_self_audit(current_time)
 
                     # Watchdog Check for WebSocket Heartbeat (Live mode only)
                     if self.mode in ["LIVE", "LIVE_REAL"] and self.websocket_active and self.last_websocket_tick_time:
                         elapsed = (datetime.datetime.now(datetime.timezone.utc) - self.last_websocket_tick_time).total_seconds()
                         if elapsed > 45.0:
                             self.add_log(f"⚠️ WebSocket heartbeat timeout! No ticks received for {elapsed:.1f}s. Reconnecting...")
-                            self.websocket_active = False
-                            if self.kws:
-                                try:
-                                    self.kws.close()
-                                except Exception:
-                                    pass
-                                self.kws = None
+                            self._teardown_websocket()
                             self._start_websocket()
 
                     if not self.websocket_active:
@@ -3059,7 +3273,9 @@ class LiveManager:
                 # Daily Drawdown Circuit Breaker Check (configurable %, default 6%)
                 limit_pct = getattr(self, 'daily_loss_limit_pct', 0.06)
                 max_daily_loss = self.capital * limit_pct
-                current_daily_pnl = self.realized_pnl + total_unrealized
+                net_realized = self.realized_pnl - getattr(self, 'realized_charges', 0.0)
+                display_realized = net_realized if self.mode in ("LIVE", "LIVE_REAL") else self.realized_pnl
+                current_daily_pnl = display_realized + total_unrealized
                 if current_daily_pnl <= -max_daily_loss and not getattr(self, 'circuit_breaker_tripped', False):
                     self.circuit_breaker_tripped = True
                     self.add_log(f"🚨 {limit_pct*100:.1f}% DAILY DRAWDOWN CIRCUIT BREAKER TRIPPED! Current PnL: ₹{current_daily_pnl:.2f} (Limit: -₹{max_daily_loss:.2f})")
@@ -3088,8 +3304,10 @@ class LiveManager:
                     "market_status": "OPEN" if is_market_open else "CLOSED",
                     "mode": self.mode,
                     "account": {
-                        "balance": round(live_cap + self.realized_pnl + total_unrealized, 2),
+                        "balance": round(live_cap + display_realized + total_unrealized, 2),
                         "realized_pnl": round(self.realized_pnl, 2),
+                        "charges": round(getattr(self, 'realized_charges', 0.0), 2),
+                        "net_realized_pnl": round(net_realized, 2),
                         "unrealized_pnl": round(total_unrealized, 2),
                         "capital": live_cap
                     },
@@ -3151,7 +3369,53 @@ class LiveManager:
                     time.sleep(2)  # Brief pause so broadcast can flush
                     raise  # Re-raise → systemd Restart=always will restart the service
                 
+        # Instantiate the loop end cleanly; add EOD Self-Audit helper below
             time.sleep(tick_interval)
+
+    def _run_eod_self_audit(self, current_time):
+        """Run once daily (>= 15:25 IST) to compute gross/charges/net, rolling 10-day CE vs PE edge & persist telemetry."""
+        today_str = current_time.strftime('%Y-%m-%d')
+        if getattr(self, 'eod_audit_date', None) == today_str:
+            return
+        self.eod_audit_date = today_str
+        try:
+            trades = load_live_trades()
+            today_tr = [t for t in trades if t.get('date') == today_str]
+            g_day = sum(float(t.get('pnl', 0.0)) for t in today_tr)
+            c_day = sum(float(t.get('charges', 0.0)) for t in today_tr)
+            n_day = g_day - c_day
+            ce_day = sum(float(t.get('net_pnl', float(t.get('pnl', 0.0)) - float(t.get('charges', 0.0)))) for t in today_tr if t.get('type') == 'CE')
+            pe_day = sum(float(t.get('net_pnl', float(t.get('pnl', 0.0)) - float(t.get('charges', 0.0)))) for t in today_tr if t.get('type') == 'PE')
+
+            recent_dates = sorted(set(t.get('date') for t in trades if t.get('date')))[-10:]
+            r_tr = [t for t in trades if t.get('date') in recent_dates]
+            r_ce = sum(float(t.get('pnl', 0.0)) - float(t.get('charges', 0.0)) for t in r_tr if t.get('type') == 'CE')
+            r_pe = sum(float(t.get('pnl', 0.0)) - float(t.get('charges', 0.0)) for t in r_tr if t.get('type') == 'PE')
+
+            kb = load_symbol_knowledge()
+            hist = kb.setdefault("daily_telemetry", [])
+            hist = [h for h in hist if h.get("date") != today_str]
+            hist.append({
+                "date": today_str, "mode": self.mode, "trades": len(today_tr),
+                "gross_pnl": round(g_day, 2), "charges": round(c_day, 2), "net_pnl": round(n_day, 2),
+                "ce_net": round(ce_day, 2), "pe_net": round(pe_day, 2),
+                "rolling10_ce_net": round(r_ce, 2), "rolling10_pe_net": round(r_pe, 2),
+            })
+            kb["daily_telemetry"] = hist[-60:]
+            save_symbol_knowledge(kb)
+
+            msg = (f"📊 [EOD SELF-AUDIT {today_str}] {len(today_tr)} slices | Gross ₹{g_day:+.2f} | "
+                   f"Charges ₹{c_day:.2f} | Net ₹{n_day:+.2f} (CE ₹{ce_day:+.2f} / PE ₹{pe_day:+.2f}) | "
+                   f"10D Rolling CE ₹{r_ce:+.2f} / PE ₹{r_pe:+.2f}")
+            self.add_log(msg)
+            send_telegram_alert(
+                f"📊 <b>EOD SELF-AUDIT ({today_str})</b>\n"
+                f"Mode: {self.mode} | Slices: {len(today_tr)}\n"
+                f"Gross: ₹{g_day:+.2f} | Charges: ₹{c_day:.2f} | <b>Net: ₹{n_day:+.2f}</b>\n"
+                f"10-Day Rolling Net: CE ₹{r_ce:+.2f} | PE ₹{r_pe:+.2f}"
+            )
+        except Exception as e:
+            self.add_log(f"⚠️ EOD Self-Audit error: {e}")
 
 # Create a global LiveManager instance
 live_manager = LiveManager()
@@ -3239,8 +3503,10 @@ class AutoPilotScheduler:
                         
                         # --- AUTONOMOUS WATCHDOG: Invariant Enforcement & Silent Tick Recovery ---
                         elif self.live_manager.status in ["RUNNING", "FEED_DISRUPTED"]:
-                            # 1. Invariant Watchdog: Day High and Strike Validity (at/after 09:30 AM IST)
-                            if current_time >= datetime.time(9, 30) and self.live_manager.mode in ["LIVE", "LIVE_REAL"]:
+                            # 1. Invariant Watchdog: 20s startup grace after 09:30 AM IST so strike selection + WS handshake finish cleanly
+                            strikes_ready = (self.live_manager.strategy_state.get('PE', {}).get('strike') is not None
+                                             or self.live_manager.strategy_state.get('CE', {}).get('strike') is not None)
+                            if current_time >= datetime.time(9, 30, 20) and strikes_ready and self.live_manager.mode in ["LIVE", "LIVE_REAL"]:
                                 st_type = self.live_manager.strategy_type
                                 check_legs = []
                                 if st_type in ['PE_SELL', 'BOTH']:
@@ -3248,28 +3514,36 @@ class AutoPilotScheduler:
                                 if st_type in ['CE_SELL', 'BOTH']:
                                     check_legs.append('CE')
                                 
+                                selected_utc = getattr(self.live_manager, '_strikes_selected_utc', None)
+                                since_sel = (datetime.datetime.now(datetime.timezone.utc) - selected_utc).total_seconds() if selected_utc else 999.0
                                 for leg_type in check_legs:
                                     leg_state = self.live_manager.strategy_state.get(leg_type, {})
                                     leg_strike = leg_state.get('strike')
-                                    if leg_strike and (leg_state.get('day_high', 0.0) <= 0.0 or leg_state.get('price', 0.0) <= 0.0):
-                                        self.live_manager.add_log(f"⚡ [Auto-Pilot Watchdog] Invariant breach detected on {leg_type} {leg_strike} (Day High: {leg_state.get('day_high')}). Triggering autonomous recovery...")
+                                    needs_heal = leg_strike and (
+                                        leg_state.get('day_high', 0.0) <= 0.0
+                                        or (leg_state.get('price', 0.0) <= 0.0 and since_sel >= 25.0)
+                                    )
+                                    if needs_heal:
+                                        self.live_manager.add_log(f"⚡ [Auto-Pilot Watchdog] Invariant breach detected on {leg_type} {leg_strike} (Day High: {leg_state.get('day_high')}, Price: {leg_state.get('price')}). Triggering autonomous recovery...")
                                         self.live_manager.autonomous_heal_strike(leg_type, leg_strike, now)
                                     if (leg_state.get('runaway_blocked') and not leg_state.get('runaway_hold_until')
                                             and leg_state.get('open_premium', 0.0) > 0
                                             and 0 < leg_state.get('price', 0.0) <= leg_state.get('open_premium', 0.0)):
                                         leg_state['runaway_blocked'] = False
+                                        leg_state['above_entry_threshold'] = False
                                         self.live_manager.add_log(f"⚡ [Auto-Pilot Watchdog] Healed stale runaway_blocked on {leg_type} {leg_strike} (LTP ₹{leg_state.get('price'):.2f} <= open ₹{leg_state.get('open_premium'):.2f}).")
                                         record_runtime_anomaly("STALE_RUNAWAY_HEALED", {"leg": leg_type, "strike": leg_strike})
                                 
-                                # 2. Invariant Watchdog: Active WebSocket Tokens
+                                # 2. Invariant Watchdog: Active WebSocket Tokens (skip while connecting within 10s handshake)
                                 required_tokens = len(check_legs)
-                                if len(self.live_manager.websocket_tokens) < required_tokens:
+                                ws_age = time.time() - getattr(self.live_manager, '_ws_connecting_since', 0.0)
+                                if len(self.live_manager.websocket_tokens) < required_tokens and ws_age >= 10.0:
                                     self.live_manager.add_log(f"⚡ [Auto-Pilot Watchdog] Missing WebSocket tokens ({len(self.live_manager.websocket_tokens)}/{required_tokens}). Re-resolving and arming...")
                                     self.live_manager._resolve_and_subscribe_tokens(now)
 
                             # 3. Heartbeat Watchdog: Silence detection (>60 seconds)
                             last_tick = self.live_manager.last_tick_time
-                            if last_tick is not None:
+                            if last_tick is not None and strikes_ready:
                                 stale_seconds = (datetime.datetime.now(datetime.timezone.utc) - last_tick).total_seconds()
                                 if stale_seconds > 60:
                                     self.live_manager.add_log(
@@ -3283,11 +3557,14 @@ class AutoPilotScheduler:
                                     except Exception as w_ex:
                                         self.live_manager.add_log(f"Watchdog re-subscription failed: {w_ex}")
                     else:
-                        # Outside trading hours: if running, auto-stop
+                        # Outside trading hours: if running, auto-stop & ensure zero idle WebSocket leaks
                         if self.live_manager.status in ["RUNNING", "FEED_DISRUPTED", "AWAITING_TOKEN"]:
                             self.live_manager.add_log("[Auto-Pilot] Scheduled stop time reached (15:30 IST). Auto-stopping trading engine...")
                             self.live_manager.stop()
                             self.manually_stopped_today = False
+                        elif getattr(self.live_manager, 'kws', None) is not None or getattr(self.live_manager, '_spawned_sockets', []):
+                            with self.live_manager.lock:
+                                self.live_manager._teardown_websocket()
             except Exception as e:
                 print(f"Error in Auto-Pilot Scheduler loop: {e}")
             
