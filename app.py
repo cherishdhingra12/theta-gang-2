@@ -547,12 +547,12 @@ def api_live_stream():
     resp = Response(event_stream(), mimetype="text/event-stream")
     resp.headers['X-Accel-Buffering'] = 'no'
     resp.headers['Cache-Control'] = 'no-cache, no-transform'
-    resp.headers['Connection'] = 'keep-alive'
     return resp
             
 @app.after_request
 def add_header(response):
-    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    if 'Cache-Control' not in response.headers:
+        response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'
     return response

@@ -408,6 +408,10 @@ class LiveManager:
         self.last_watchdog_heal_time = 0.0
         self.consecutive_heal_attempts = {}
         self._log_rate_state = {}
+        self._last_self_login_mono = None
+        self._self_login_attempts_date = None
+        self._self_login_failures_today = 0
+        self._last_token_wait_log_mono = None
 
     def place_zerodha_order(self, symbol, transaction_type, quantity, order_type="MARKET", trigger_price=0.0, price=0.0, wait_polls=6):
         """
@@ -1460,6 +1464,9 @@ class LiveManager:
             except Exception as ex:
                 self.add_log(f"⚠️ [Pre-Flight Warning] Zerodha client not connected: {ex}")
                 return False
+        if not self.kite:
+            self.add_log("⚠️ [Pre-Flight Pending] Zerodha client unavailable (awaiting valid token).")
+            return False
                 
         try:
             self.kite.profile()
@@ -1657,26 +1664,70 @@ class LiveManager:
                 pass
                 
         from kiteconnect import KiteConnect
-        
-        if access_token and token_date == today_str:
-            self.add_log("Reusing valid Zerodha access token from Oracle VPS for today.")
-            kite = KiteConnect(api_key=api_key)
-            kite.set_access_token(access_token)
-            if hasattr(kite, 'reqsession') and hasattr(kite.reqsession, 'timeout'):
-                kite.reqsession.timeout = 15
-            try:
-                # Test session validity
-                kite.profile()
-                return kite
-            except Exception as e:
-                self.add_log(f"Stored access token is invalid: {e}. Waiting for Oracle VPS to push fresh token.")
 
-        # ── Oracle-VPS-Only Token Mode ──────────────────────────────────────
-        # The token is generated exclusively at 08:45 IST every weekday by
-        # token_refresher.py on the Oracle VPS.
-        # We NEVER attempt local browser logins on GCP VPS to prevent session invalidation.
-        # ───────────────────────────────────────────────────────────────────
-        self.add_log(f"[TOKEN] Waiting for today's token ({today_str}) from Oracle VPS in ~/.kite_shared_token.json...")
+        def _validate_kite_token(tok, label):
+            if not tok:
+                return None
+            k_client = KiteConnect(api_key=api_key)
+            k_client.set_access_token(tok)
+            if hasattr(k_client, 'reqsession') and hasattr(k_client.reqsession, 'timeout'):
+                k_client.reqsession.timeout = 15
+            k_client.profile()
+            self.add_log(label)
+            return k_client
+
+        if access_token and token_date == today_str:
+            try:
+                return _validate_kite_token(access_token, "Reusing valid Zerodha access token from Oracle VPS for today.")
+            except Exception as e:
+                self.add_log(f"Stored access token is invalid: {e}. Triggering self-healing token lookup...")
+
+        # ── Autonomous Self-Healing Fallback (TOTP direct HTTP login) ────────
+        # If shared token is missing, stale, or rejected (e.g. external refresher failed),
+        # auto-authenticate via .env TOTP credentials with rate-limit & daily failure circuit-breaker.
+        if self._self_login_attempts_date != today_str:
+            self._self_login_attempts_date = today_str
+            self._self_login_failures_today = 0
+
+        now_mono = time.monotonic()
+        if (totp_secret and str(totp_secret).strip()
+                and self._self_login_failures_today < 3
+                and (self._last_self_login_mono is None or (now_mono - self._last_self_login_mono) >= 120.0)):
+            self._last_self_login_mono = now_mono
+            try:
+                self.add_log("⚡ [Self-Healing] Shared Zerodha token unavailable/stale. Auto-authenticating via TOTP...")
+                new_token = automate_kite_login(api_key, api_secret, user_id, password, totp_secret)
+                if new_token:
+                    kite_ok = _validate_kite_token(new_token, "⚡ [Self-Healing] Auto-authenticated fresh Zerodha session for today.")
+                    try:
+                        tmp_shared = f"{shared_path}.tmp.{os.getpid()}"
+                        payload = {
+                            "access_token": new_token,
+                            "api_key": api_key,
+                            "date": today_str,
+                            "token_date": today_str,
+                            "source": "theta_gang_self_heal",
+                            "generated_at": datetime.datetime.now(pytz.timezone('Asia/Kolkata')).isoformat()
+                        }
+                        with open(tmp_shared, 'w') as f:
+                            json.dump(payload, f, indent=2)
+                        os.replace(tmp_shared, shared_path)
+                    except Exception:
+                        pass
+                    self._self_login_failures_today = 0
+                    record_runtime_anomaly("TOKEN_SELF_HEALED", {"date": today_str, "user_id": user_id})
+                    send_telegram_alert(f"⚡ <b>TOKEN SELF-HEALED</b>\nShared token was missing/stale; Theta Gang 2 auto-authenticated cleanly via TOTP ({today_str}).")
+                    return kite_ok
+            except Exception as auth_err:
+                self._self_login_failures_today += 1
+                self.add_log(f"🔴 [Self-Healing Token Error ({self._self_login_failures_today}/3)] {auth_err}")
+                record_runtime_anomaly("TOKEN_SELF_HEAL_FAILED", {"date": today_str, "attempt": self._self_login_failures_today, "error": str(auth_err)})
+                if self._self_login_failures_today >= 3:
+                    send_telegram_alert(f"🚨 <b>ZERODHA AUTO-LOGIN FAILED (3/3)</b>\nError: {auth_err}\nVerify Zerodha password/TOTP in .env or supply manual token.")
+
+        if self._last_token_wait_log_mono is None or (now_mono - self._last_token_wait_log_mono) >= 30.0:
+            self._last_token_wait_log_mono = now_mono
+            self.add_log(f"[TOKEN] Waiting for valid token ({today_str}) in ~/.kite_shared_token.json...")
         return None
 
 

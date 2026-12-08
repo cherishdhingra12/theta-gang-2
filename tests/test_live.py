@@ -1482,6 +1482,91 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertEqual(tel["ce_net"], 3800.0)
         self.assertEqual(tel["pe_net"], -1600.0)
 
+    def test_waitress_wsgi_serves_live_stream_without_hop_by_hop_error(self):
+        """Regression: Waitress WSGI must serve /api/live/stream & /api/playback/stream without PEP 3333 hop-by-hop headers."""
+        import base64
+        from waitress.task import hop_by_hop
+        import app as flask_app
+
+        def _check_sse(path):
+            captured = {}
+            def start_response(status, headers, exc_info=None):
+                for k, _ in headers:
+                    if k.lower() in hop_by_hop:
+                        raise AssertionError(f"{k} is a hop-by-hop header; forbidden by PEP 3333")
+                captured['status'] = status
+                captured['headers'] = {k.lower(): v for k, v in headers}
+
+            with patch.dict(os.environ, {'BASIC_AUTH_USER': 'testu', 'BASIC_AUTH_PASS': 'testp'}):
+                environ = {
+                    'REQUEST_METHOD': 'GET',
+                    'PATH_INFO': path,
+                    'SERVER_NAME': 'localhost',
+                    'SERVER_PORT': '5001',
+                    'wsgi.url_scheme': 'http',
+                    'HTTP_AUTHORIZATION': 'Basic ' + base64.b64encode(b'testu:testp').decode(),
+                }
+                it = iter(flask_app.app(environ, start_response))
+                first_chunk = next(it)
+                if hasattr(it, 'close'):
+                    it.close()
+                self.assertEqual(captured['status'], '200 OK')
+                self.assertIn('text/event-stream', captured['headers'].get('content-type', ''))
+                self.assertNotIn('connection', captured['headers'])
+                self.assertTrue(first_chunk.startswith(b'data: '))
+
+        _check_sse('/api/live/stream')
+        _check_sse('/api/playback/stream')
+
+    def test_preflight_handles_missing_token_without_none_crash(self):
+        """Regression: preflight_health_check returns False cleanly when get_kite_client() returns None."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.kite = None
+        with patch.object(manager, 'get_kite_client', return_value=None):
+            ok = manager.preflight_health_check(datetime.datetime(2026, 12, 8, 9, 15, 0))
+        self.assertFalse(ok)
+        self.assertTrue(any("Pre-Flight Pending" in l for l in manager.logs))
+
+    def test_get_kite_client_self_heals_stale_shared_token_and_rate_limits(self):
+        """Autonomous Self-Healing: stale/missing shared token triggers TOTP auto-login cleanly with cooldown."""
+        import tempfile
+        manager = LiveManager()
+        fake_cfg = {
+            'kite_api_key': 'K1', 'kite_api_secret': 'S1',
+            'kite_user_id': 'U1', 'kite_password': 'P1', 'kite_totp_secret': 'JBSWY3DPEHPK3PXP'
+        }
+        mock_kite = MagicMock()
+        anomalies = []
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch('os.path.expanduser', return_value=tmpdir), \
+             patch('live_feed.load_strategy_config', return_value=fake_cfg), \
+             patch('urllib.request.urlopen', side_effect=OSError("connection refused")), \
+             patch('live_feed.automate_kite_login', return_value="HEALED_TOK_123") as mock_login, \
+             patch('kiteconnect.KiteConnect', return_value=mock_kite), \
+             patch('live_feed.record_runtime_anomaly', side_effect=lambda cat, d=None: anomalies.append((cat, d))), \
+             patch('live_feed.send_telegram_alert'):
+            client = manager.get_kite_client()
+            self.assertIsNotNone(client)
+            mock_login.assert_called_once()
+            mock_kite.set_access_token.assert_called_with("HEALED_TOK_123")
+            mock_kite.profile.assert_called_once()
+            self.assertTrue(any(cat == "TOKEN_SELF_HEALED" for cat, _ in anomalies))
+            shared_file = os.path.join(tmpdir, ".kite_shared_token.json")
+            self.assertTrue(os.path.exists(shared_file))
+
+            # Verify rate-limiting if login subsequently fails repeatedly
+            os.remove(shared_file)
+            manager._last_self_login_mono = None
+            with patch('live_feed.automate_kite_login', side_effect=RuntimeError("bad auth")):
+                res1 = manager.get_kite_client()
+                self.assertIsNone(res1)
+                self.assertEqual(manager._self_login_failures_today, 1)
+                # Immediate retry within 120s cooldown must NOT hammer login again
+                res2 = manager.get_kite_client()
+                self.assertIsNone(res2)
+                self.assertEqual(manager._self_login_failures_today, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
