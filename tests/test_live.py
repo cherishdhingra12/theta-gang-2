@@ -1528,44 +1528,75 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("Pre-Flight Pending" in l for l in manager.logs))
 
-    def test_get_kite_client_self_heals_stale_shared_token_and_rate_limits(self):
-        """Autonomous Self-Healing: stale/missing shared token triggers TOTP auto-login cleanly with cooldown."""
+    def test_passive_shared_token_consumer_never_mints_and_recovers(self):
+        """Passive Token Consumer: never calls automate_kite_login; alerts if delayed; auto-recovers once external minter writes token."""
         import tempfile
+        import kite_auth
         manager = LiveManager()
-        fake_cfg = {
-            'kite_api_key': 'K1', 'kite_api_secret': 'S1',
-            'kite_user_id': 'U1', 'kite_password': 'P1', 'kite_totp_secret': 'JBSWY3DPEHPK3PXP'
-        }
+        fake_cfg = {'kite_api_key': 'K1'}
         mock_kite = MagicMock()
         anomalies = []
+        alerts = []
+        today_str = datetime.date.today().isoformat()
+        ist = pytz.timezone('Asia/Kolkata')
+        late_now = ist.localize(datetime.datetime.combine(datetime.date.today(), datetime.time(9, 21, 0)))
+
+        class _FakeDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return late_now
+
         with tempfile.TemporaryDirectory() as tmpdir, \
              patch('os.path.expanduser', return_value=tmpdir), \
              patch('live_feed.load_strategy_config', return_value=fake_cfg), \
-             patch('urllib.request.urlopen', side_effect=OSError("connection refused")), \
-             patch('live_feed.automate_kite_login', return_value="HEALED_TOK_123") as mock_login, \
+             patch.object(kite_auth, 'automate_kite_login') as mock_login, \
              patch('kiteconnect.KiteConnect', return_value=mock_kite), \
+             patch('live_feed.datetime.datetime', _FakeDateTime), \
              patch('live_feed.record_runtime_anomaly', side_effect=lambda cat, d=None: anomalies.append((cat, d))), \
-             patch('live_feed.send_telegram_alert'):
-            client = manager.get_kite_client()
-            self.assertIsNotNone(client)
-            mock_login.assert_called_once()
-            mock_kite.set_access_token.assert_called_with("HEALED_TOK_123")
-            mock_kite.profile.assert_called_once()
-            self.assertTrue(any(cat == "TOKEN_SELF_HEALED" for cat, _ in anomalies))
-            shared_file = os.path.join(tmpdir, ".kite_shared_token.json")
-            self.assertTrue(os.path.exists(shared_file))
+             patch('live_feed.send_telegram_alert', side_effect=lambda msg: alerts.append(msg)):
+            # 1. Missing shared token -> returns None, NEVER calls automate_kite_login, sends 1 delay alert >= 09:20 IST
+            c1 = manager.get_kite_client()
+            self.assertIsNone(c1)
+            mock_login.assert_not_called()
+            self.assertEqual(len(alerts), 1)
+            self.assertTrue(any(cat == "SHARED_TOKEN_DELAYED" for cat, _ in anomalies))
 
-            # Verify rate-limiting if login subsequently fails repeatedly
-            os.remove(shared_file)
-            manager._last_self_login_mono = None
-            with patch('live_feed.automate_kite_login', side_effect=RuntimeError("bad auth")):
-                res1 = manager.get_kite_client()
-                self.assertIsNone(res1)
-                self.assertEqual(manager._self_login_failures_today, 1)
-                # Immediate retry within 120s cooldown must NOT hammer login again
-                res2 = manager.get_kite_client()
-                self.assertIsNone(res2)
-                self.assertEqual(manager._self_login_failures_today, 1)
+            # Repeat call within 30s does not spam wait logs or duplicate alert
+            wait_logs_before = len(manager.logs)
+            c2 = manager.get_kite_client()
+            self.assertIsNone(c2)
+            self.assertEqual(len(manager.logs), wait_logs_before)
+            self.assertEqual(len(alerts), 1)
+            mock_login.assert_not_called()
+
+            # 2. External project writes today's shared token -> instant auto-recovery
+            shared_file = os.path.join(tmpdir, ".kite_shared_token.json")
+            with open(shared_file, 'w') as f:
+                json.dump({"access_token": "EXT_MINTED_TOK", "api_key": "K1", "date": today_str}, f)
+
+            c3 = manager.get_kite_client()
+            self.assertIsNotNone(c3)
+            mock_login.assert_not_called()
+            mock_kite.set_access_token.assert_called_with("EXT_MINTED_TOK")
+            mock_kite.profile.assert_called_once()
+            self.assertTrue(any(cat == "SHARED_TOKEN_RECOVERED" for cat, _ in anomalies))
+
+    def test_single_leg_ce_sell_health_token_count(self):
+        """Health status expects 1 WebSocket token for CE_SELL instead of failing on 2."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.strategy_type = "CE_SELL"
+        manager.kite = MagicMock()
+        manager.strategy_state = {
+            'PE': {'strike': None, 'day_high': 0.0, 'price': 0.0, 'position': None},
+            'CE': {'strike': 25650, 'day_high': 180.0, 'price': 160.0, 'position': None},
+        }
+        manager.websocket_tokens = {222: {'opt_type': 'CE', 'symbol': 'NFO:NIFTY26D0825650CE'}}
+        with patch.object(manager, 'get_current_time', return_value=datetime.datetime(2026, 12, 9, 10, 0, 0)), \
+             patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
+            health = manager.get_health_status()
+        self.assertEqual(health['status'], 'HEALTHY')
+        self.assertEqual(health['warnings'], [])
 
 
 if __name__ == '__main__':

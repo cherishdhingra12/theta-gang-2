@@ -87,6 +87,16 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('kite_totp_secret').value = config.kite_totp_secret || '';
             
             updateAutopilotBadge(!!config.auto_pilot, liveManagerRunningState);
+            const rulesPill = document.getElementById('active-rules-pill');
+            if (rulesPill) {
+                const tags = [];
+                if (config.enable_2sl_trend_freeze !== false) tags.push('2-SL Freeze');
+                if (config.lock_leg_after_target_win !== false) tags.push('1-Win-Done');
+                tags.push(`${config.post_sl_cooldown_seconds ?? 20}s Guard`);
+                if (config.resting_limit_entries !== false) tags.push('Resting Limit');
+                if (config.realistic_paper_charges !== false) tags.push('Zerodha Charges');
+                rulesPill.textContent = `Active Guardrails: ${tags.join(' | ')}`;
+            }
         } catch (error) {
             console.error('Error loading config:', error);
         }

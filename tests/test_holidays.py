@@ -2,6 +2,7 @@ import unittest
 import os
 import sys
 import datetime
+import tempfile
 import pytz
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'backtester'))
@@ -14,10 +15,33 @@ from nse_holidays import (
     is_market_hours_now,
     NSE_HOLIDAYS_2026
 )
+import live_feed
 from live_feed import LiveManager, AutoPilotScheduler
 
 
 class TestNSEHolidays(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.TemporaryDirectory()
+        self._orig_paths = (
+            live_feed.TRADES_PATH,
+            live_feed.LIVE_STATE_PATH,
+            live_feed.SYMBOL_KNOWLEDGE_PATH,
+            live_feed.CONFIG_PATH,
+        )
+        live_feed.TRADES_PATH = os.path.join(self.test_dir.name, "live_trades.json")
+        live_feed.LIVE_STATE_PATH = os.path.join(self.test_dir.name, "live_state.json")
+        live_feed.SYMBOL_KNOWLEDGE_PATH = os.path.join(self.test_dir.name, "symbol_knowledge.json")
+        live_feed.CONFIG_PATH = os.path.join(self.test_dir.name, "config.json")
+
+    def tearDown(self):
+        (
+            live_feed.TRADES_PATH,
+            live_feed.LIVE_STATE_PATH,
+            live_feed.SYMBOL_KNOWLEDGE_PATH,
+            live_feed.CONFIG_PATH,
+        ) = self._orig_paths
+        self.test_dir.cleanup()
+
     def test_holiday_detection(self):
         # 2026-09-14 is Ganesh Chaturthi
         self.assertTrue(is_trading_holiday('2026-09-14'))

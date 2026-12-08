@@ -282,7 +282,10 @@ def api_playback_stream():
         finally:
             playback_manager.unregister_client(q)
             
-    return Response(event_stream(), mimetype="text/event-stream")
+    resp = Response(event_stream(), mimetype="text/event-stream")
+    resp.headers['X-Accel-Buffering'] = 'no'
+    resp.headers['Cache-Control'] = 'no-cache, no-transform'
+    return resp
 
 @app.route('/live')
 def live():

@@ -9,7 +9,6 @@ import random
 import os
 import json
 from engine import round_to_nearest_strike, get_time_to_expiry_years, black_scholes, get_trailed_sl
-from kite_auth import automate_kite_login
 try:
     from nse_holidays import is_trading_holiday, get_holiday_name, get_market_day_status, is_market_hours_now
 except ImportError:
@@ -408,10 +407,10 @@ class LiveManager:
         self.last_watchdog_heal_time = 0.0
         self.consecutive_heal_attempts = {}
         self._log_rate_state = {}
-        self._last_self_login_mono = None
-        self._self_login_attempts_date = None
-        self._self_login_failures_today = 0
         self._last_token_wait_log_mono = None
+        self._token_wait_started_mono = None
+        self._token_delayed_alert_date = None
+        self._last_preflight_attempt_mono = 0.0
 
     def place_zerodha_order(self, symbol, transaction_type, quantity, order_type="MARKET", trigger_price=0.0, price=0.0, wait_polls=6):
         """
@@ -1521,9 +1520,10 @@ class LiveManager:
                 if ce_state.get('strike') and ce_state.get('day_high', 0.0) <= 0.0:
                     is_healthy = False
                     warnings.append(f"CE {ce_state.get('strike')} Day High is 0.00")
-                if pe_state.get('strike') and len(self.websocket_tokens) < 2:
+                req_toks = 2 if self.strategy_type == 'BOTH' else 1
+                if (pe_state.get('strike') or ce_state.get('strike')) and len(self.websocket_tokens) < req_toks:
                     is_healthy = False
-                    warnings.append(f"Incomplete option tokens in WebSocket ({len(self.websocket_tokens)}/2)")
+                    warnings.append(f"Incomplete option tokens in WebSocket ({len(self.websocket_tokens)}/{req_toks})")
 
         return {
             "status": "HEALTHY" if is_healthy else "DEGRADED",
@@ -1614,37 +1614,30 @@ class LiveManager:
     def get_kite_client(self):
         config = load_strategy_config()
         api_key = config.get('kite_api_key', '')
-        api_secret = config.get('kite_api_secret', '')
-        user_id = config.get('kite_user_id', '')
-        password = config.get('kite_password', '')
-        totp_secret = config.get('kite_totp_secret', '')
-        
-        if not api_key or not api_secret or not user_id or not password:
-            raise ValueError("Zerodha API Key, Secret, User ID, and Password must be configured.")
-            
+        if not api_key:
+            raise ValueError("Zerodha API Key must be configured.")
+
         today_str = datetime.date.today().isoformat()
-        
-        # Check if we have a valid token for today pushed by the Oracle VPS
-        import os
-        import json
         shared_path = os.path.join(os.path.expanduser("~"), ".kite_shared_token.json")
         access_token = None
         token_date = None
+        token_api_key = None
         if os.path.exists(shared_path):
             try:
                 with open(shared_path, 'r') as f:
                     data = json.load(f)
                     access_token = data.get("access_token")
                     token_date = data.get("token_date") or data.get("date")
+                    token_api_key = data.get("api_key")
             except Exception:
                 pass
 
-        # ── Self-Healing Fallback: Pull directly from Oracle VPS API if token missing or outdated ──
-        if not (access_token and token_date == today_str):
+        # Optional remote pull ONLY when ORACLE_SHARED_TOKEN_URL is explicitly configured
+        oracle_url = os.getenv("ORACLE_SHARED_TOKEN_URL", "").strip()
+        if oracle_url and not (access_token and token_date == today_str):
             try:
                 import urllib.request
                 import base64
-                oracle_url = os.getenv("ORACLE_SHARED_TOKEN_URL", "http://127.0.0.1/api/shared-token")
                 req = urllib.request.Request(oracle_url)
                 auth_user = os.getenv("BASIC_AUTH_USER", "admin")
                 auth_pass = os.getenv("BASIC_AUTH_PASS", "admin")
@@ -1659,75 +1652,57 @@ class LiveManager:
                             token_date = data["date"]
                             with open(shared_path, 'w') as f:
                                 json.dump({"access_token": access_token, "token_date": token_date, "source": "self-healed-pull"}, f, indent=2)
-                            self.add_log("⚡ [Self-Healing] Successfully fetched today's shared token directly from Oracle VPS API!")
-            except Exception as pull_err:
+                            self.add_log("⚡ [Self-Healing] Successfully fetched today's shared token from remote API!")
+            except Exception:
                 pass
-                
+
         from kiteconnect import KiteConnect
 
-        def _validate_kite_token(tok, label):
-            if not tok:
-                return None
-            k_client = KiteConnect(api_key=api_key)
-            k_client.set_access_token(tok)
-            if hasattr(k_client, 'reqsession') and hasattr(k_client.reqsession, 'timeout'):
-                k_client.reqsession.timeout = 15
-            k_client.profile()
-            self.add_log(label)
-            return k_client
+        now_mono = time.monotonic()
+        if token_api_key and token_api_key != api_key and token_date == today_str:
+            access_token = None
 
         if access_token and token_date == today_str:
             try:
-                return _validate_kite_token(access_token, "Reusing valid Zerodha access token from Oracle VPS for today.")
+                k_client = KiteConnect(api_key=api_key)
+                k_client.set_access_token(access_token)
+                if hasattr(k_client, 'reqsession') and hasattr(k_client.reqsession, 'timeout'):
+                    k_client.reqsession.timeout = 15
+                k_client.profile()
+                if self._token_wait_started_mono is not None:
+                    waited_s = int(now_mono - self._token_wait_started_mono)
+                    self._token_wait_started_mono = None
+                    self._last_token_wait_log_mono = None
+                    record_runtime_anomaly("SHARED_TOKEN_RECOVERED", {"date": today_str, "waited_seconds": waited_s})
+                    self.add_log(f"⚡ [Token Recovered] Consumed valid shared Zerodha token after {waited_s}s.")
+                else:
+                    self.add_log("Reusing valid Zerodha access token from Oracle VPS for today.")
+                return k_client
             except Exception as e:
-                self.add_log(f"Stored access token is invalid: {e}. Triggering self-healing token lookup...")
+                if self._last_token_wait_log_mono is None or (now_mono - self._last_token_wait_log_mono) >= 30.0:
+                    self._last_token_wait_log_mono = now_mono
+                    self.add_log(f"Stored shared token rejected ({e}). Awaiting updated token from external refresher...")
 
-        # ── Autonomous Self-Healing Fallback (TOTP direct HTTP login) ────────
-        # If shared token is missing, stale, or rejected (e.g. external refresher failed),
-        # auto-authenticate via .env TOTP credentials with rate-limit & daily failure circuit-breaker.
-        if self._self_login_attempts_date != today_str:
-            self._self_login_attempts_date = today_str
-            self._self_login_failures_today = 0
-
-        now_mono = time.monotonic()
-        if (totp_secret and str(totp_secret).strip()
-                and self._self_login_failures_today < 3
-                and (self._last_self_login_mono is None or (now_mono - self._last_self_login_mono) >= 120.0)):
-            self._last_self_login_mono = now_mono
-            try:
-                self.add_log("⚡ [Self-Healing] Shared Zerodha token unavailable/stale. Auto-authenticating via TOTP...")
-                new_token = automate_kite_login(api_key, api_secret, user_id, password, totp_secret)
-                if new_token:
-                    kite_ok = _validate_kite_token(new_token, "⚡ [Self-Healing] Auto-authenticated fresh Zerodha session for today.")
-                    try:
-                        tmp_shared = f"{shared_path}.tmp.{os.getpid()}"
-                        payload = {
-                            "access_token": new_token,
-                            "api_key": api_key,
-                            "date": today_str,
-                            "token_date": today_str,
-                            "source": "theta_gang_self_heal",
-                            "generated_at": datetime.datetime.now(pytz.timezone('Asia/Kolkata')).isoformat()
-                        }
-                        with open(tmp_shared, 'w') as f:
-                            json.dump(payload, f, indent=2)
-                        os.replace(tmp_shared, shared_path)
-                    except Exception:
-                        pass
-                    self._self_login_failures_today = 0
-                    record_runtime_anomaly("TOKEN_SELF_HEALED", {"date": today_str, "user_id": user_id})
-                    send_telegram_alert(f"⚡ <b>TOKEN SELF-HEALED</b>\nShared token was missing/stale; Theta Gang 2 auto-authenticated cleanly via TOTP ({today_str}).")
-                    return kite_ok
-            except Exception as auth_err:
-                self._self_login_failures_today += 1
-                self.add_log(f"🔴 [Self-Healing Token Error ({self._self_login_failures_today}/3)] {auth_err}")
-                record_runtime_anomaly("TOKEN_SELF_HEAL_FAILED", {"date": today_str, "attempt": self._self_login_failures_today, "error": str(auth_err)})
-                if self._self_login_failures_today >= 3:
-                    send_telegram_alert(f"🚨 <b>ZERODHA AUTO-LOGIN FAILED (3/3)</b>\nError: {auth_err}\nVerify Zerodha password/TOTP in .env or supply manual token.")
+        # Passive consumer only: never mint a Zerodha token here (external minter owns session)
+        if self._token_wait_started_mono is None:
+            self._token_wait_started_mono = now_mono
 
         if self._last_token_wait_log_mono is None or (now_mono - self._last_token_wait_log_mono) >= 30.0:
             self._last_token_wait_log_mono = now_mono
             self.add_log(f"[TOKEN] Waiting for valid token ({today_str}) in ~/.kite_shared_token.json...")
+
+        now_ist = datetime.datetime.now(pytz.timezone('Asia/Kolkata'))
+        waited_secs = now_mono - self._token_wait_started_mono
+        if (now_ist.date().isoformat() == today_str
+                and datetime.time(8, 50) <= now_ist.time() < datetime.time(15, 30)
+                and (now_ist.time() >= datetime.time(9, 20) or waited_secs >= 600.0)
+                and self._token_delayed_alert_date != today_str):
+            self._token_delayed_alert_date = today_str
+            record_runtime_anomaly("SHARED_TOKEN_DELAYED", {"date": today_str, "time": now_ist.strftime("%H:%M:%S")})
+            send_telegram_alert(
+                f"🚨 <b>SHARED TOKEN MISSING ({today_str})</b>\n"
+                f"Theta Gang 2 is waiting at {now_ist.strftime('%H:%M:%S')} IST for ~/.kite_shared_token.json from the external token refresher."
+            )
         return None
 
 
@@ -3123,10 +3098,16 @@ class LiveManager:
                             
                             self.disruption_counter = 0
                             self.zerodha_consecutive_errors = 0
-                            if self.feed_disrupted or self.status == "AWAITING_TOKEN":
+                            was_awaiting_tok = (self.status == "AWAITING_TOKEN")
+                            if self.feed_disrupted or was_awaiting_tok:
                                 self.feed_disrupted = False
                                 self.status = "RUNNING"
                                 self.add_log("Zerodha live feed connected.")
+                                if (was_awaiting_tok and self.mode in ["LIVE", "LIVE_REAL"]
+                                        and t_time >= datetime.time(9, 31)
+                                        and self.strategy_state['PE']['strike'] is None
+                                        and self.strategy_state['CE']['strike'] is None):
+                                    self._sync_session(current_time)
                                 
                             spot_val = quotes.get("NSE:NIFTY 50", {}).get("last_price")
                             if spot_val:
@@ -3272,7 +3253,7 @@ class LiveManager:
                         self._resolve_and_subscribe_tokens(current_time)
                 
                 # B. Strategy Rules check
-                if self.strategy_state['PE']['strike'] is not None:
+                if self.strategy_state['PE']['strike'] is not None or self.strategy_state['CE']['strike'] is not None:
                     # Periodic 60s exchange OHLC peak X reconciliation while flat & 20s SL order sync while in trade
                     if t_time >= datetime.time(9, 30) and t_time < datetime.time(15, 15):
                         self._reconcile_peak_x_from_exchange(current_time)
@@ -3524,12 +3505,15 @@ class AutoPilotScheduler:
                     continue
 
                 if is_auto_pilot and is_trading_day:
-                    # Pre-flight diagnostic (09:15 - 09:28 IST)
+                    # Pre-flight diagnostic (09:15 - 09:28 IST): retry every 30s if still waiting on token
                     if datetime.time(9, 15) <= current_time < datetime.time(9, 28):
                         if self.preflight_checked_date != current_date:
-                            self.live_manager.add_log("[Auto-Pilot] Executing automated pre-flight health diagnostic...")
-                            self.live_manager.preflight_health_check(now)
-                            self.preflight_checked_date = current_date
+                            now_mono = time.monotonic()
+                            last_att = getattr(self.live_manager, '_last_preflight_attempt_mono', 0.0)
+                            if (now_mono - last_att) >= 30.0:
+                                self.live_manager._last_preflight_attempt_mono = now_mono
+                                if self.live_manager.preflight_health_check(now):
+                                    self.preflight_checked_date = current_date
 
                     start_time = datetime.time(9, 8)
                     stop_time = datetime.time(15, 30)
