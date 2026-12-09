@@ -1598,6 +1598,112 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertEqual(health['status'], 'HEALTHY')
         self.assertEqual(health['warnings'], [])
 
+    def test_strangle_final_margin_and_live_real_second_leg_equity_parity(self):
+        """Regression (Dec 9 11:27): Use basket final.total and avoid LIVE_REAL used+free double-counting."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.capital = 500000.0
+        manager.kite = MagicMock()
+        manager.strategy_state = {
+            'PE': {'strike': 26100, 'position': None},
+            'CE': {'strike': 25900, 'position': 'SHORT_2_LOTS'},
+        }
+        now = datetime.datetime(2026, 12, 9, 11, 30, 0)
+
+        def _fake_basket(params):
+            if len(params) == 1:
+                return {"initial": {"total": 387447.19}, "final": {"total": 355720.69}}
+            return {"initial": {"total": 455990.34}, "final": {"total": 392933.84}}
+
+        manager.kite.basket_order_margins.side_effect = _fake_basket
+
+        # 1. LIVE mode: uses final.total (392933.84 * 1.15 = 451873.92 <= 500000) -> ALLOWED
+        self.assertTrue(manager._check_entry_margin_ok('PE', 2, now))
+
+        # 2. LIVE_REAL mode with CE already blocking 355720.69 (free_cash=144279.31, used=355720.69 -> total=500000)
+        manager.mode = "LIVE_REAL"
+        manager._invalidate_margin_caches()
+        manager.kite.margins.return_value = {
+            "available": {"live_balance": 144279.31},
+            "utilised": {"debits": 355720.69},
+        }
+        self.assertTrue(manager._check_entry_margin_ok('PE', 2, now))
+
+        # 3. LIVE_REAL mode underfunded equity (free=40000, used=250000 -> total=290000 < 451873.92) -> BLOCKED
+        manager._invalidate_margin_caches()
+        manager.kite.margins.return_value = {
+            "available": {"live_balance": 40000.0},
+            "utilised": {"debits": 250000.0},
+        }
+        with patch('live_feed.send_telegram_alert'):
+            self.assertFalse(manager._check_entry_margin_ok('PE', 2, now))
+
+    def test_margin_failure_cooldown_and_anomaly_dedup_prevents_flood(self):
+        """Repeated margin failures within 60s log/alert once; LOG_FLOOD_THROTTLED dedups per hour."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.capital = 250000.0
+        manager.kite = MagicMock()
+        manager.kite.basket_order_margins.return_value = {"initial": {"total": 380000.0}, "final": {"total": 350000.0}}
+        manager.strategy_state = {'PE': {'strike': 26100, 'position': None}, 'CE': {'strike': 25900, 'position': None}}
+        now = datetime.datetime(2026, 12, 9, 11, 30, 0)
+
+        with patch('live_feed.send_telegram_alert') as mock_tg:
+            self.assertFalse(manager._check_entry_margin_ok('PE', 2, now))
+            logs_after_first = len(manager.logs)
+            for _ in range(10):
+                self.assertFalse(manager._check_entry_margin_ok('PE', 2, now))
+            self.assertEqual(len(manager.logs), logs_after_first)
+            mock_tg.assert_called_once()
+
+        # Verify anomaly deduplication preserves prior entries
+        live_feed.record_runtime_anomaly("TOKEN_SELF_HEALED", {"info": "keep_me"})
+        for _ in range(15):
+            live_feed.record_runtime_anomaly("LOG_FLOOD_THROTTLED", {"tag": "[MARGIN]"})
+        kb = live_feed.load_symbol_knowledge()
+        floods = [a for a in kb.get("anomalies", []) if a.get("category") == "LOG_FLOOD_THROTTLED"]
+        self.assertEqual(len(floods), 1)
+        self.assertTrue(any(a.get("category") == "TOKEN_SELF_HEALED" for a in kb.get("anomalies", [])))
+
+    def test_async_telegram_does_not_block_caller(self):
+        """send_telegram_alert enqueues in < 0.2s even if network call is slow/stalled."""
+        def _slow_post(*args, **kwargs):
+            import time as _t
+            _t.sleep(0.5)
+        with patch.dict(os.environ, {'TELEGRAM_BOT_TOKEN': 'tok', 'TELEGRAM_CHAT_ID': '123'}), \
+             patch('requests.post', side_effect=_slow_post):
+            t0 = __import__('time').monotonic()
+            live_feed.send_telegram_alert("Non-blocking test alert")
+            elapsed = __import__('time').monotonic() - t0
+            self.assertLess(elapsed, 0.2)
+
+    def test_sync_session_restores_same_day_strikes_and_threshold(self):
+        """Mid-day restart preserves today's 09:30 strikes, open CE position, and PE above_entry_threshold."""
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 9, 11, 58, 0))
+        live_feed.save_live_state({
+            "date": "2026-12-09",
+            "strategy_state": {
+                "PE": {"strike": 26100, "day_high": 288.8, "open_premium": 224.45, "above_entry_threshold": True, "position": None},
+                "CE": {"strike": 25900, "day_high": 317.5, "open_premium": 276.0, "position": "SHORT_2_LOTS", "entry_price": 285.75, "current_sl": 317.5, "target": 190.5, "min_price": 228.85, "entry_count": 1, "entry_time": "09:55:51"}
+            }
+        })
+        manager.kite = MagicMock()
+        manager.kite.quote.side_effect = lambda syms: {
+            s: {"last_price": 259.5 if "PE" in s else 229.0, "ohlc": {"high": 288.8 if "PE" in s else 317.5, "low": 220.0}}
+            for s in syms
+        }
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch.object(manager, '_resolve_and_subscribe_tokens'):
+            manager._sync_session(now)
+
+        self.assertEqual(manager.strategy_state['PE']['strike'], 26100)
+        self.assertTrue(manager.strategy_state['PE']['above_entry_threshold'])
+        self.assertEqual(manager.strategy_state['CE']['strike'], 25900)
+        self.assertEqual(manager.strategy_state['CE']['position'], 'SHORT_2_LOTS')
+        self.assertEqual(manager.strategy_state['CE']['entry_price'], 285.75)
+
 
 if __name__ == '__main__':
     unittest.main()

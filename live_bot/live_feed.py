@@ -73,6 +73,11 @@ def record_runtime_anomaly(category, details=None):
         if "anomalies" not in data:
             data["anomalies"] = []
         now_iso = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).isoformat()
+        if category == "LOG_FLOOD_THROTTLED" and isinstance(details, dict):
+            tag = details.get("tag")
+            hour_prefix = now_iso[:13]
+            if any(a.get("category") == category and a.get("tag") == tag and str(a.get("timestamp", "")).startswith(hour_prefix) for a in data["anomalies"]):
+                return
         entry = {"timestamp": now_iso, "category": category}
         if isinstance(details, dict):
             entry.update(details)
@@ -306,18 +311,42 @@ def get_inception_summary(unrealized_pnl=0.0):
         "start_date": start_date
     }
 
+_TG_QUEUE = queue.Queue(maxsize=100)
+_TG_WORKER_LOCK = threading.Lock()
+_TG_WORKER_STARTED = False
+
+def _telegram_worker():
+    import requests
+    while True:
+        token, chat_id, message = _TG_QUEUE.get()
+        try:
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            payload = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
+            requests.post(url, json=payload, timeout=5)
+        except Exception as e:
+            print(f"Error sending Telegram alert: {e}")
+        finally:
+            _TG_QUEUE.task_done()
+
 def send_telegram_alert(message):
+    """Non-blocking background Telegram dispatcher so network stalls never block trading ticks."""
+    global _TG_WORKER_STARTED
     token = os.environ.get('TELEGRAM_BOT_TOKEN')
     chat_id = os.environ.get('TELEGRAM_CHAT_ID')
     if not token or not chat_id:
         return
     try:
-        import requests
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
-        requests.post(url, json=payload, timeout=5)
+        if not _TG_WORKER_STARTED:
+            with _TG_WORKER_LOCK:
+                if not _TG_WORKER_STARTED:
+                    t = threading.Thread(target=_telegram_worker, daemon=True)
+                    t.start()
+                    _TG_WORKER_STARTED = True
+        _TG_QUEUE.put_nowait((token, chat_id, message))
+    except queue.Full:
+        pass
     except Exception as e:
-        print(f"Error sending Telegram alert: {e}")
+        print(f"Error queueing Telegram alert: {e}")
 
 
 class LiveManager:
@@ -411,6 +440,7 @@ class LiveManager:
         self._token_wait_started_mono = None
         self._token_delayed_alert_date = None
         self._last_preflight_attempt_mono = 0.0
+        self._margin_fail_log_mono = {}
 
     def place_zerodha_order(self, symbol, transaction_type, quantity, order_type="MARKET", trigger_price=0.0, price=0.0, wait_polls=6):
         """
@@ -733,6 +763,7 @@ class LiveManager:
         net_pnl = round(pnl - charges, 2)
         self.realized_pnl += pnl
         self.realized_charges = getattr(self, 'realized_charges', 0.0) + charges
+        self._invalidate_margin_caches()
 
         save_live_trade({
             "date": current_time.strftime('%Y-%m-%d'),
@@ -752,23 +783,53 @@ class LiveManager:
         })
         return pnl, charges, net_pnl
 
+    def _invalidate_margin_caches(self):
+        self._cached_broker_margins = None
+        self._cached_broker_margins_time = 0.0
+        self._cached_calculated_margins = None
+        self._cached_calculated_margins_time = 0.0
+        self._cached_calculated_margins_key = None
+
     def _check_entry_margin_ok(self, opt_type, extra_lots, current_time):
-        """Enforce identical 1.15x SPAN+Exposure pre-trade margin gate across BOTH LIVE and LIVE_REAL."""
+        """Enforce 1.15x post-hedge margin parity across LIVE & LIVE_REAL without tick/alert storms."""
         if self.mode not in ("LIVE", "LIVE_REAL"):
             return True
-        margin_req, _ = self.calculate_margins(current_time, extra_leg=opt_type, extra_lots=extra_lots)
-        if margin_req <= 0:
+        combined_req, _ = self.calculate_margins(current_time, extra_leg=opt_type, extra_lots=extra_lots)
+        if combined_req <= 0:
             return True
+
+        required_total = combined_req * 1.15
         if self.mode == "LIVE_REAL" and self.kite:
             margins_info = self.get_live_broker_margins()
-            avail_cash = margins_info.get("available", 0.0) if margins_info else self.capital
+            free_cash = float(margins_info.get("available", 0.0) or 0.0) if margins_info else float(self.capital)
+            used_margin = float(margins_info.get("utilised", 0.0) or 0.0) if margins_info else 0.0
+            avail_equity = free_cash + used_margin
+            cur_req, _ = self.calculate_margins(current_time)
+            inc_req = max(0.0, combined_req - cur_req) if cur_req > 0 else combined_req
+            equity_short = avail_equity < required_total
+            cash_short = (used_margin > 0 and free_cash < inc_req)
+            shortfall = equity_short or cash_short
+            avail_display = free_cash if cash_short and not equity_short else avail_equity
+            req_display = inc_req if cash_short and not equity_short else required_total
         else:
             net_realized = getattr(self, 'realized_pnl', 0.0) - getattr(self, 'realized_charges', 0.0)
-            avail_cash = max(0.0, self.capital + net_realized)
-        if avail_cash < margin_req * 1.15:
-            self.add_log(f"🔴 Pre-trade Margin Check FAILED ({self.mode}): Available ₹{avail_cash:.2f} < Required ₹{margin_req * 1.15:.2f} (15% buffer). Entry Suppressed.")
-            send_telegram_alert(f"🔴 <b>MARGIN CHECK FAILED ({self.mode})</b>\nAvail: ₹{avail_cash:.2f} | Req: ₹{margin_req * 1.15:.2f}\nEntry Skipped.")
+            avail_display = max(0.0, self.capital + net_realized)
+            req_display = required_total
+            shortfall = avail_display < req_display
+
+        if shortfall:
+            now_mono = time.monotonic()
+            last_fail = getattr(self, '_margin_fail_log_mono', {}).get(opt_type)
+            if last_fail is None or (now_mono - last_fail) >= 60.0:
+                if not hasattr(self, '_margin_fail_log_mono'):
+                    self._margin_fail_log_mono = {}
+                self._margin_fail_log_mono[opt_type] = now_mono
+                self.add_log(f"🔴 Pre-trade Margin Check FAILED ({self.mode}): Available ₹{avail_display:.2f} < Required ₹{req_display:.2f} (15% buffer). Entry Suppressed.")
+                record_runtime_anomaly("MARGIN_ENTRY_SUPPRESSED", {"leg": opt_type, "mode": self.mode, "avail": round(avail_display, 2), "req": round(req_display, 2)})
+                send_telegram_alert(f"🔴 <b>MARGIN CHECK FAILED ({self.mode})</b>\nAvail: ₹{avail_display:.2f} | Req: ₹{req_display:.2f}\nEntry Skipped.")
             return False
+        if hasattr(self, '_margin_fail_log_mono'):
+            self._margin_fail_log_mono.pop(opt_type, None)
         return True
 
     def _finalize_sl_exit(self, opt_type, strike, state, exit_fill_price, current_time):
@@ -823,6 +884,7 @@ class LiveManager:
         state['entry_order_id'] = None
         state['entry_order_price'] = 0.0
         state['entry_brokerage_pending'] = True
+        self._invalidate_margin_caches()
 
         if self.mode == "LIVE_REAL" and self.kite:
             symbol = self.get_option_symbol(strike, opt_type, current_time)
@@ -1855,9 +1917,11 @@ class LiveManager:
                             })
                     
                 if params:
-                    # Call Zerodha basket margins API to get combined margin with strangle benefit
+                    # Call Zerodha basket margins API: prefer post-hedge/premium final.total (fallback initial.total)
                     res = self.kite.basket_order_margins(params)
-                    margin_required = res.get("initial", {}).get("total", 0.0)
+                    final_total = float((res.get("final") or {}).get("total", 0.0) or 0.0)
+                    init_total = float((res.get("initial") or {}).get("total", 0.0) or 0.0)
+                    margin_required = final_total if final_total > 0 else init_total
                     if margin_required > 0:
                         margin_res = (round(margin_required, 2), round(margin_required * 1.20, 2))
                         self._cached_calculated_margins = margin_res
@@ -2028,44 +2092,56 @@ class LiveManager:
             self.add_log("Current time is before 09:30 AM. Ticks will be processed in real-time. Strike selection will occur at 09:30 AM.")
             return
         try:
-            df = yf.download(tickers=self.symbol, period='1d', interval='1m')
-            if df.empty:
-                self.add_log("No historical spot data available for today yet. Waiting for market ticks.")
-                return
-            
-            # Flatten columns
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = [col[0] for col in df.columns]
+            target_date_str = current_time.strftime('%Y-%m-%d') if hasattr(current_time, 'strftime') else str(current_time)[:10]
+            saved_state = load_live_state()
+            saved_pe_k = (saved_state or {}).get('strategy_state', {}).get('PE', {}).get('strike') if saved_state and saved_state.get('date') == target_date_str else None
+            saved_ce_k = (saved_state or {}).get('strategy_state', {}).get('CE', {}).get('strike') if saved_state and saved_state.get('date') == target_date_str else None
+
+            if self.mode in ["LIVE", "LIVE_REAL"] and saved_pe_k and saved_ce_k:
+                pe_strike = int(saved_pe_k)
+                ce_strike = int(saved_ce_k)
+                self.strategy_state.setdefault('PE', self._new_leg_state())['strike'] = pe_strike
+                self.strategy_state.setdefault('CE', self._new_leg_state())['strike'] = ce_strike
+                self.add_log(f"[Sync] Restored 09:30 Strikes from live_state.json: PE {pe_strike} | CE {ce_strike}")
+            else:
+                df = yf.download(tickers=self.symbol, period='1d', interval='1m')
+                if df.empty:
+                    self.add_log("No historical spot data available for today yet. Waiting for market ticks.")
+                    return
                 
-            df = df.reset_index()
-            df['Datetime'] = pd.to_datetime(df['Datetime'])
-            
-            try:
-                df['Datetime'] = df['Datetime'].dt.tz_convert('Asia/Kolkata')
-            except TypeError:
-                if df['Datetime'].dt.tz is None:
-                    df['Datetime'] = df['Datetime'].dt.localize('UTC').dt.tz_convert('Asia/Kolkata')
+                # Flatten columns
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = [col[0] for col in df.columns]
                     
-            df = df.sort_values('Datetime').reset_index(drop=True)
-            
-            # Filter up to current time
-            df = df[df['Datetime'] <= current_time]
-            if df.empty:
-                return
+                df = df.reset_index()
+                df['Datetime'] = pd.to_datetime(df['Datetime'])
                 
-            # Find 09:30 AM close
-            bars_before_930 = df[df['Datetime'].dt.time <= datetime.time(9, 30)]
-            if bars_before_930.empty:
-                self.add_log("Time is before 09:30 AM. Ticks will be processed in real-time.")
-                return
+                try:
+                    df['Datetime'] = df['Datetime'].dt.tz_convert('Asia/Kolkata')
+                except TypeError:
+                    if df['Datetime'].dt.tz is None:
+                        df['Datetime'] = df['Datetime'].dt.localize('UTC').dt.tz_convert('Asia/Kolkata')
+                        
+                df = df.sort_values('Datetime').reset_index(drop=True)
                 
-            spot_930 = bars_before_930.iloc[-1]['Close']
-            pe_strike = round_to_nearest_strike(spot_930 + self.strike_offset_pe)
-            ce_strike = round_to_nearest_strike(spot_930 + self.strike_offset_ce)
-            
-            self.strategy_state['PE']['strike'] = pe_strike
-            self.strategy_state['CE']['strike'] = ce_strike
-            self.add_log(f"Strikes Selected at 09:30 AM close ({spot_930:.2f}): PE {pe_strike} | CE {ce_strike}")
+                # Filter up to current time
+                df = df[df['Datetime'] <= current_time]
+                if df.empty:
+                    return
+                    
+                # Find 09:30 AM close
+                bars_before_930 = df[df['Datetime'].dt.time <= datetime.time(9, 30)]
+                if bars_before_930.empty:
+                    self.add_log("Time is before 09:30 AM. Ticks will be processed in real-time.")
+                    return
+                    
+                spot_930 = bars_before_930.iloc[-1]['Close']
+                pe_strike = round_to_nearest_strike(spot_930 + self.strike_offset_pe)
+                ce_strike = round_to_nearest_strike(spot_930 + self.strike_offset_ce)
+                
+                self.strategy_state['PE']['strike'] = pe_strike
+                self.strategy_state['CE']['strike'] = ce_strike
+                self.add_log(f"Strikes Selected at 09:30 AM close ({spot_930:.2f}): PE {pe_strike} | CE {ce_strike}")
             
             modes = []
             if self.strategy_type in ['PE_SELL', 'BOTH']:
@@ -2269,6 +2345,10 @@ class LiveManager:
                     if s_leg.get('entry_order_id'):
                         leg['entry_order_id'] = s_leg.get('entry_order_id')
                         leg['entry_order_price'] = float(s_leg.get('entry_order_price', 0.0) or 0.0)
+                    if s_leg.get('day_high', 0.0) > leg.get('day_high', 0.0):
+                        leg['day_high'] = s_leg['day_high']
+                    if not s_leg.get('position') and s_leg.get('above_entry_threshold') is not None:
+                        leg['above_entry_threshold'] = bool(s_leg['above_entry_threshold'])
                     if s_leg.get('position'):
                         leg['position'] = s_leg['position']
                         leg['entry_price'] = s_leg.get('entry_price', 0.0)
@@ -2277,8 +2357,6 @@ class LiveManager:
                         leg['target'] = s_leg.get('target', 0.0)
                         leg['min_price'] = s_leg.get('min_price', float('inf'))
                         leg['entry_count'] = s_leg.get('entry_count', 1)
-                        if s_leg.get('day_high', 0.0) > leg.get('day_high', 0.0):
-                            leg['day_high'] = s_leg['day_high']
                         restored_legs.add(opt_type)
                         self.add_log(f"[Sync] Restored in-flight {opt_type} position: {leg['position']} @ ₹{leg['entry_price']:.2f} (Entry: {leg['entry_time']}, SL ID: {leg.get('sl_order_id')})")
                 self._reconcile_broker_state_on_sync(current_time)
@@ -3321,10 +3399,11 @@ class LiveManager:
                 live_cap = self.capital
                 broker_utilised = 0.0
                 if self.mode == "LIVE_REAL" and broker_margins:
-                    # In LIVE_REAL mode, use actual Zerodha cash balance if available
-                    if broker_margins.get("available", 0.0) > 0.0:
-                        live_cap = broker_margins["available"]
+                    # In LIVE_REAL mode, equity balance is free cash + utilised margin (do not shrink by blocked margin)
+                    free_cash = broker_margins.get("available", 0.0)
                     broker_utilised = broker_margins.get("utilised", 0.0)
+                    if free_cash > 0.0 or broker_utilised > 0.0:
+                        live_cap = free_cash + broker_utilised
                 
                 margin_required, margin_safe = self.calculate_margins(current_time)
                 
