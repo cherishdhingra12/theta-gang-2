@@ -1886,6 +1886,145 @@ class TestLiveFeedEngine(unittest.TestCase):
         )
         self.assertFalse(should_watchdog_run)
 
+    def test_sl_arm_reject_retries_and_bg_sync_self_heals_missing_sl(self):
+        """Rejected SL-L never stores dead ID; immediate retry arms SL, and BG sync self-heals missing/cancelled SL."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.lot_size = 65
+        manager.kite = MagicMock()
+        now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 10, 10, 30, 0))
+        state = {**manager._new_leg_state(), 'strike': 26000, 'day_high': 200.0}
+        manager.strategy_state = {'PE': state, 'CE': manager._new_leg_state()}
+
+        # Entry activates: 1st SL REJECTED -> immediate retry OPEN -> stores ORD-SL-OK
+        manager.kite.place_order.side_effect = ["ORD-SL-BAD", "ORD-SL-OK"]
+        manager.kite.order_history.side_effect = [
+            [{"status": "REJECTED", "filled_quantity": 0, "average_price": 0.0, "status_message": "RMS"}],
+        ] + [[{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}] for _ in range(6)]
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch('live_feed.time.sleep'):
+            manager._activate_filled_entry('PE', 26000, state, 180.0, 2, now)
+        self.assertEqual(state['sl_order_id'], "ORD-SL-OK")
+
+        # Simulate unexpectedly cancelled SL-L -> _sync_active_sl_orders self-heals & records SL_SELF_HEALED
+        manager.kite.place_order.side_effect = ["ORD-SL-HEALED"]
+        manager.kite.order_history.side_effect = (
+            [[{"status": "CANCELLED", "filled_quantity": 0, "average_price": 0.0}]]
+            + [[{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}] for _ in range(6)]
+        )
+        manager.last_sl_sync_time = 0.0
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch('live_feed.time.sleep'):
+            manager._sync_active_sl_orders(now)
+        self.assertEqual(state['sl_order_id'], "ORD-SL-HEALED")
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get("category") == "SL_SELF_HEALED" for a in kb.get("anomalies", [])))
+
+    def test_target_lot1_partial_fill_sweeps_and_guards_remaining_qty(self):
+        """Target Lot 1 sweeps residual fills; unclosed partial syncs SL-L to exact remaining_qty_override."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.lot_size = 65
+        manager.kite = MagicMock()
+        now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 10, 11, 15, 0))
+        manager.strategy_state = {
+            'PE': {
+                **manager._new_leg_state(),
+                'strike': 26000, 'day_high': 200.0, 'position': 'SHORT_2_LOTS',
+                'entry_price': 180.0, 'current_sl': 200.0, 'target': 120.0,
+                'min_price': 120.0, 'sl_order_id': 'SL-2LOT', 'entry_count': 1, 'entry_time': '10:00:00',
+            },
+            'CE': manager._new_leg_state(),
+        }
+        # Primary BUY 65 fills 40 -> sweep BUY 25 fails/stays 0 -> partial 40/65 -> keeps SHORT_2_LOTS & SL qty 90
+        manager.kite.place_order.side_effect = ["L1-PARTIAL", "L1-SWEEP-FAIL"]
+        manager.kite.order_history.side_effect = (
+            [[{"status": "OPEN", "filled_quantity": 40, "average_price": 120.0}] for _ in range(6)]
+            + [[{"status": "CANCELLED", "filled_quantity": 40, "average_price": 120.0}],
+               [{"status": "REJECTED", "filled_quantity": 0, "average_price": 0.0, "status_message": "Illiquid"}]]
+        )
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch('live_feed.time.sleep'):
+            manager._evaluate_strategy_for_leg('PE', 120.0, 200.0, 120.0, now)
+
+        st = manager.strategy_state['PE']
+        self.assertEqual(st['position'], 'SHORT_2_LOTS')
+        self.assertEqual(st['remaining_qty_override'], 90)
+        self.assertEqual(st['target'], 0.0)
+        manager.kite.modify_order.assert_called()
+        self.assertEqual(manager.kite.modify_order.call_args.kwargs['quantity'], 90)
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get("category") == "TARGET_PARTIAL_FILL" for a in kb.get("anomalies", [])))
+
+    def test_restart_reconcile_handles_odd_partial_entry_and_missing_sl(self):
+        """Restart reconcile flattens odd partial entry (never promotes 2 lots) and self-heals missing SL."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.lot_size = 65
+        manager.kite = MagicMock()
+        now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 10, 12, 5, 0))
+        manager.strategy_state = {
+            'PE': {
+                **manager._new_leg_state(),
+                'strike': 26100, 'day_high': 200.0, 'position': None,
+                'entry_order_id': 'ORD-ODD', 'entry_order_price': 180.0,
+            },
+            'CE': {
+                **manager._new_leg_state(),
+                'strike': 25900, 'day_high': 250.0, 'position': 'SHORT_2_LOTS',
+                'entry_price': 225.0, 'current_sl': 250.0, 'target': 150.0, 'sl_order_id': None,
+            },
+        }
+        manager.kite.place_order.side_effect = ["FLAT-40", "HEAL-CE-SL"]
+        manager.kite.order_history.side_effect = (
+            [[{"status": "COMPLETE", "filled_quantity": 40, "average_price": 180.0}],
+             [{"status": "COMPLETE", "filled_quantity": 40, "average_price": 181.0}]]
+            + [[{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}] for _ in range(6)]
+        )
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch('live_feed.time.sleep'):
+            manager._reconcile_broker_state_on_sync(now)
+
+        self.assertIsNone(manager.strategy_state['PE']['position'])
+        self.assertIsNone(manager.strategy_state['PE']['entry_order_id'])
+        self.assertEqual(manager.strategy_state['CE']['sl_order_id'], "HEAL-CE-SL")
+
+    def test_eod_audit_verifies_broker_and_auto_flattens_orphan_bot_short(self):
+        """EOD audit leaves unrelated NIFTY positions alone, auto-flattens bot orphan short, and logs broker_verified."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.lot_size = 65
+        manager.kite = MagicMock()
+        now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 10, 15, 25, 0))
+        manager.strategy_state = {
+            'PE': {**manager._new_leg_state(), 'strike': 26100, 'position': None},
+            'CE': {**manager._new_leg_state(), 'strike': 25900, 'position': None},
+        }
+        exp = datetime.date(2026, 12, 15)
+        pe_sym = manager.get_option_symbol(26100, 'PE', now).split(':')[-1]
+        manager.kite.positions.return_value = {
+            "net": [
+                {"exchange": "NFO", "tradingsymbol": pe_sym, "quantity": -65},
+                {"exchange": "NFO", "tradingsymbol": "NIFTY26DEC27000CE", "quantity": -65},
+            ]
+        }
+        manager.kite.place_order.return_value = "EOD-CLOSE-65"
+        manager.kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 65, "average_price": 10.5}]
+
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=exp), \
+             patch('live_feed.time.sleep'):
+            manager._run_eod_self_audit(now)
+
+        manager.kite.place_order.assert_called_once()
+        self.assertEqual(manager.kite.place_order.call_args.kwargs['tradingsymbol'], pe_sym)
+        self.assertEqual(manager.kite.place_order.call_args.kwargs['quantity'], 65)
+        self.assertEqual(manager.kite.place_order.call_args.kwargs['market_protection'], -1)
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get("category") == "EOD_ORPHAN_SHORT_SELF_HEALED" for a in kb.get("anomalies", [])))
+        tel = [h for h in kb.get("daily_telemetry", []) if h.get("date") == "2026-12-10"][-1]
+        self.assertTrue(tel.get("broker_verified"))
+        self.assertEqual(tel.get("open_bot_qty"), 65)
+
 
 if __name__ == '__main__':
     unittest.main()

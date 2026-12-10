@@ -617,6 +617,40 @@ class LiveManager:
             return "PARTIAL", filled_qty, filled_price
         return "ABORT", 0, 0.0
 
+    def _execute_market_buy_with_sweep(self, symbol, qty, fallback_price):
+        """Place BUY MARKET order and immediately sweep any unfilled residual once. Returns (filled_qty, avg_px)."""
+        if qty <= 0 or not self.kite:
+            return 0, float(fallback_price)
+
+        already_filled = 0
+        weighted_sum = 0.0
+        for attempt_label in ("PRIMARY", "SWEEP"):
+            to_buy = max(0, int(qty) - already_filled)
+            if to_buy <= 0:
+                break
+            if attempt_label == "SWEEP":
+                self.add_log(f"⚠️ [EXIT SWEEP] {symbol} filled {already_filled}/{qty}; sweeping residual {to_buy} qty with MARKET.")
+            res = self.place_zerodha_order(symbol, "BUY", to_buy, order_type="MARKET")
+            ord_id = res.get("order_id") if res else None
+            filled_now = int(res.get("filled_quantity", 0) or 0) if res else 0
+            px_now = float(res["filled_price"]) if res and res.get("filled_price", 0) > 0 else float(fallback_price)
+            if attempt_label == "PRIMARY" and ord_id and filled_now < to_buy:
+                if (res or {}).get("status") == "OPEN":
+                    self.cancel_zerodha_order(ord_id)
+                snap = self._get_order_snapshot(ord_id)
+                if snap:
+                    filled_now = min(snap["filled_quantity"], to_buy)
+                    if snap["average_price"] > 0:
+                        px_now = snap["average_price"]
+            elif res and res.get("status") == "COMPLETE" and filled_now == 0:
+                filled_now = to_buy
+            if filled_now > 0:
+                weighted_sum += filled_now * px_now
+                already_filled += filled_now
+
+        avg_px = round(weighted_sum / already_filled, 2) if already_filled > 0 else float(fallback_price)
+        return already_filled, avg_px
+
     def _close_position_real(self, symbol, qty, state, fallback_price, cancel_first=False):
         """
         Safely exit a real position without double-buying if the exchange SL-L order already filled.
@@ -644,36 +678,10 @@ class LiveManager:
 
         remaining_qty = max(0, qty - already_filled)
         if remaining_qty > 0:
-            res = self.place_zerodha_order(symbol, "BUY", remaining_qty, order_type="MARKET")
-            mkt_ord_id = res.get("order_id") if res else None
-            filled_now = int(res.get("filled_quantity", 0) or 0) if res else 0
-            mkt_px = float(res["filled_price"]) if res and res.get("filled_price", 0) > 0 else float(fallback_price)
-            if mkt_ord_id and filled_now < remaining_qty:
-                if (res or {}).get("status") == "OPEN":
-                    self.cancel_zerodha_order(mkt_ord_id)
-                snap2 = self._get_order_snapshot(mkt_ord_id)
-                if snap2:
-                    filled_now = min(snap2["filled_quantity"], remaining_qty)
-                    if snap2["average_price"] > 0:
-                        mkt_px = snap2["average_price"]
-            elif res and res.get("status") == "COMPLETE" and filled_now == 0:
-                filled_now = remaining_qty
-
-            if filled_now > 0:
-                weighted_sum += filled_now * mkt_px
-                already_filled += filled_now
-
-            unfilled = max(0, qty - already_filled)
-            if unfilled > 0:
-                self.add_log(f"⚠️ [EXIT SWEEP] {symbol} filled {already_filled}/{qty}; sweeping residual {unfilled} qty with MARKET.")
-                sweep = self.place_zerodha_order(symbol, "BUY", unfilled, order_type="MARKET")
-                sweep_filled = int(sweep.get("filled_quantity", 0) or 0) if sweep else 0
-                sweep_px = float(sweep["filled_price"]) if sweep and sweep.get("filled_price", 0) > 0 else float(fallback_price)
-                if sweep and sweep.get("status") == "COMPLETE" and sweep_filled == 0:
-                    sweep_filled = unfilled
-                if sweep_filled > 0:
-                    weighted_sum += sweep_filled * sweep_px
-                    already_filled += sweep_filled
+            buy_filled, buy_px = self._execute_market_buy_with_sweep(symbol, remaining_qty, fallback_price)
+            if buy_filled > 0:
+                weighted_sum += buy_filled * buy_px
+                already_filled += buy_filled
 
             if already_filled < qty:
                 still_open = qty - already_filled
@@ -896,12 +904,31 @@ class LiveManager:
         state['unrealized'] = 0.0
         state['above_entry_threshold'] = None
         state['sl_order_id'] = None
+        state.pop('remaining_qty_override', None)
         state['last_sl_exit_time'] = current_time
 
         self.add_log(f"[{reason.upper()}] {opt_type} SL hit at {exit_fill_price:.2f} (PnL: ₹{pnl:.2f})")
         send_telegram_alert(f"🛑 <b>{reason.upper()} HIT</b>\n{opt_type} {strike} Closed @ ₹{exit_fill_price:.2f}\nPnL: ₹{pnl:.2f}")
         self._record_sl_outcome(state, opt_type, pnl, current_time)
         return pnl
+
+    def _arm_exchange_sl(self, opt_type, strike, qty, trigger_price, current_time, state):
+        """Arm exchange SL-L order with 1 immediate retry; never stores a REJECTED/CANCELLED order ID."""
+        if self.mode != "LIVE_REAL" or not self.kite or qty <= 0:
+            return False
+        symbol = self.get_option_symbol(strike, opt_type, current_time)
+        trig = round_to_tick(trigger_price)
+        for attempt in range(2):
+            sl_res = self.place_zerodha_sl_order(symbol, qty, trigger_price=trig)
+            if sl_res and sl_res.get("order_id") and sl_res.get("status") not in ("REJECTED", "CANCELLED"):
+                state['sl_order_id'] = sl_res["order_id"]
+                self.add_log(f"🛡️ [HARD SL ARMED] {opt_type} {strike} SL-L Order {state['sl_order_id']} active on Zerodha exchange @ ₹{trig:.2f}")
+                return True
+        state['sl_order_id'] = None
+        self.add_log(f"🚨 [SL_ARM_FAILED] Could not arm SL-L for {opt_type} {strike} ({qty} qty) @ ₹{trig:.2f}; BG sync will retry.")
+        record_runtime_anomaly("SL_ARM_FAILED", {"leg": opt_type, "strike": strike, "qty": qty, "trigger": trig})
+        send_telegram_alert(f"🚨 <b>SL ARMING FAILED</b>\n{opt_type} {strike} ({qty} qty) @ ₹{trig:.2f} has no active exchange SL yet; auto-retry armed.")
+        return False
 
     def _activate_filled_entry(self, opt_type, strike, state, entry_fill_price, entry_lots, current_time):
         """Commit an entry fill into state and arm exchange-side SL-L protection in LIVE_REAL."""
@@ -924,17 +951,14 @@ class LiveManager:
         state['entry_time'] = current_time.strftime('%H:%M:%S')
         state['above_entry_threshold'] = None
         state['sl_order_id'] = None
+        state.pop('remaining_qty_override', None)
         state['entry_order_id'] = None
         state['entry_order_price'] = 0.0
         state['entry_brokerage_pending'] = True
         self._invalidate_margin_caches()
 
         if self.mode == "LIVE_REAL" and self.kite:
-            symbol = self.get_option_symbol(strike, opt_type, current_time)
-            sl_res = self.place_zerodha_sl_order(symbol, entry_lots * self.lot_size, trigger_price=state['current_sl'])
-            if sl_res and sl_res.get("order_id"):
-                state['sl_order_id'] = sl_res.get("order_id")
-                self.add_log(f"🛡️ [HARD SL ARMED] {opt_type} {strike} SL-L Order {state['sl_order_id']} active on Zerodha exchange @ ₹{round_to_tick(state['current_sl']):.2f}")
+            self._arm_exchange_sl(opt_type, strike, entry_lots * self.lot_size, state['current_sl'], current_time, state)
         elif self.mode == "LIVE":
             state['sl_order_id'] = f"SIM-SL-{opt_type}-{state['entry_count']}"
 
@@ -1013,8 +1037,39 @@ class LiveManager:
         state['last_order_poll_mono'] = 0.0
         return False
 
+    def _reconcile_or_heal_sl_order(self, opt_type, strike, st, current_time, source_tag):
+        """Verify open position SL-L status; finalize filled SL or self-heal missing/inactive exchange SL-L."""
+        pos = st.get('position')
+        if not pos or not strike:
+            return
+        expected_qty = int(st.get('remaining_qty_override') or (self.lot_size * (2 if pos == 'SHORT_2_LOTS' else 1)))
+        sl_id = st.get('sl_order_id')
+        if not sl_id:
+            if self._arm_exchange_sl(opt_type, strike, expected_qty, st.get('current_sl', 0.0), current_time, st):
+                record_runtime_anomaly("SL_SELF_HEALED", {"source": source_tag, "leg": opt_type, "strike": strike, "qty": expected_qty})
+            return
+
+        snap = self._get_order_snapshot(sl_id)
+        if snap and snap["status"] == "COMPLETE" and snap["filled_quantity"] >= expected_qty:
+            fill_px = snap["average_price"] if snap["average_price"] > 0 else st.get('current_sl', 0.0)
+            self.add_log(f"🛡️ [{source_tag}] Detected filled exchange SL {sl_id} for {opt_type} {strike} @ ₹{fill_px:.2f}.")
+            self._finalize_sl_exit(opt_type, strike, st, fill_px, current_time)
+        elif snap and snap["status"] in ("CANCELLED", "REJECTED"):
+            f_qty = int(snap.get("filled_quantity", 0) or 0)
+            if f_qty >= expected_qty:
+                fill_px = snap["average_price"] if snap["average_price"] > 0 else st.get('current_sl', 0.0)
+                self._finalize_sl_exit(opt_type, strike, st, fill_px, current_time)
+                return
+            st['sl_order_id'] = None
+            heal_qty = max(0, expected_qty - f_qty)
+            if f_qty > 0:
+                st['remaining_qty_override'] = heal_qty
+            record_runtime_anomaly("SL_UNEXPECTEDLY_INACTIVE", {"source": source_tag, "leg": opt_type, "strike": strike, "status": snap["status"], "filled": f_qty})
+            if heal_qty > 0 and self._arm_exchange_sl(opt_type, strike, heal_qty, st.get('current_sl', 0.0), current_time, st):
+                record_runtime_anomaly("SL_SELF_HEALED", {"source": source_tag, "leg": opt_type, "strike": strike, "qty": heal_qty})
+
     def _sync_active_sl_orders(self, current_time):
-        """Every 20s in LIVE_REAL, verify active exchange SL-L orders in case one filled between ticks."""
+        """Every 20s in LIVE_REAL, verify active exchange SL-L orders and self-heal any missing/inactive SL-L."""
         if self.mode != "LIVE_REAL" or not self.kite:
             return
         now_mono = time.time()
@@ -1024,16 +1079,7 @@ class LiveManager:
 
         for opt_type in ['PE', 'CE']:
             st = self.strategy_state.get(opt_type, {})
-            pos = st.get('position')
-            sl_id = st.get('sl_order_id')
-            strike = st.get('strike')
-            if pos and sl_id and strike:
-                expected_qty = self.lot_size * (2 if pos == 'SHORT_2_LOTS' else 1)
-                snap = self._get_order_snapshot(sl_id)
-                if snap and snap["status"] == "COMPLETE" and snap["filled_quantity"] >= expected_qty:
-                    fill_px = snap["average_price"] if snap["average_price"] > 0 else st.get('current_sl', 0.0)
-                    self.add_log(f"🛡️ [BG SL SYNC] Detected filled exchange SL {sl_id} for {opt_type} {strike} @ ₹{fill_px:.2f}.")
-                    self._finalize_sl_exit(opt_type, strike, st, fill_px, current_time)
+            self._reconcile_or_heal_sl_order(opt_type, st.get('strike'), st, current_time, "BG SL SYNC")
 
     def _reconcile_broker_state_on_sync(self, current_time):
         """Reconcile restored state against live Zerodha orders after a mid-day process restart."""
@@ -1044,22 +1090,14 @@ class LiveManager:
             strike = st.get('strike')
             if not strike:
                 continue
-            # 1. Check if a restored SL-L already filled while offline
-            if st.get('position') and st.get('sl_order_id'):
-                expected_qty = self.lot_size * (2 if st['position'] == 'SHORT_2_LOTS' else 1)
-                snap = self._get_order_snapshot(st['sl_order_id'])
-                if snap and snap["status"] == "COMPLETE" and snap["filled_quantity"] >= expected_qty:
-                    fill_px = snap["average_price"] if snap["average_price"] > 0 else st.get('current_sl', 0.0)
-                    self.add_log(f"🔄 [RESTART RECONCILE] Restored SL {st['sl_order_id']} already filled @ ₹{fill_px:.2f}.")
-                    self._finalize_sl_exit(opt_type, strike, st, fill_px, current_time)
-            # 2. Check if a restored resting entry order filled while offline
-            elif not st.get('position') and st.get('entry_order_id'):
+            # 1. Verify or self-heal SL-L on any restored open position
+            if st.get('position'):
+                self._reconcile_or_heal_sl_order(opt_type, strike, st, current_time, "RESTART RECONCILE")
+            # 2. Check if a restored resting entry order filled/cancelled/partial-filled while offline
+            elif st.get('entry_order_id'):
                 snap = self._get_order_snapshot(st['entry_order_id'])
-                if snap and snap["status"] == "COMPLETE" and snap["filled_quantity"] > 0:
-                    fill_px = snap["average_price"] if snap["average_price"] > 0 else st.get('entry_order_price', 0.0)
-                    lots = 1 if snap["filled_quantity"] == self.lot_size else 2
-                    self.add_log(f"🔄 [RESTART RECONCILE] Restored entry {st['entry_order_id']} filled @ ₹{fill_px:.2f}.")
-                    self._activate_filled_entry(opt_type, strike, st, fill_px, lots, current_time)
+                if snap:
+                    self._finalize_real_resting_snap(opt_type, strike, st, snap, st.get('entry_order_price', 0.0), current_time)
 
     def panic_square_off(self, reason="User Emergency Panic Button"):
         """
@@ -1076,7 +1114,7 @@ class LiveManager:
             if pos and pos != 'None':
                 strike = state.get('strike')
                 lots_cnt = 2 if pos == 'SHORT_2_LOTS' else 1
-                qty = self.lot_size * lots_cnt
+                qty = int(state.get('remaining_qty_override') or (self.lot_size * lots_cnt))
                 raw_ask = state.get('best_ask', 0.0) if self.mode == "LIVE" else 0.0
                 cmp_price = round_to_tick(raw_ask if raw_ask > 0 else state.get('price', 0.0)) if self.mode in ("LIVE", "LIVE_REAL") else state.get('price', 0.0)
                 
@@ -1097,6 +1135,7 @@ class LiveManager:
                 state['position'] = None
                 state['unrealized'] = 0.0
                 state['above_entry_threshold'] = None
+                state.pop('remaining_qty_override', None)
                 self.add_log(f"✅ Emergency Closed {opt_type} {strike} position @ ₹{cmp_price:.2f}. PnL: ₹{pnl:.2f}")
                 send_telegram_alert(f"✅ <b>EMERGENCY CLOSED</b>\n{opt_type} {strike} @ ₹{cmp_price:.2f}\nPnL: ₹{pnl:.2f}\nReason: {reason}")
                 
@@ -2670,12 +2709,13 @@ class LiveManager:
                 self._cancel_resting_entry(opt_type, strike, state, current_time)
             if state['position'] is not None:
                 lots_closed = 2 if state['position'] == 'SHORT_2_LOTS' else 1
+                qty_to_close = int(state.get('remaining_qty_override') or (lots_closed * self.lot_size))
                 raw_ask = float(state.get('best_ask', 0.0) or 0.0) if self.mode == "LIVE" else 0.0
                 exit_price = round_to_tick(raw_ask if raw_ask > 0 else o_price) if self.mode in ("LIVE", "LIVE_REAL") else o_price
                 
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
-                    exit_price = self._close_position_real(symbol, lots_closed * self.lot_size, state, exit_price, cancel_first=True)
+                    exit_price = self._close_position_real(symbol, qty_to_close, state, exit_price, cancel_first=True)
                 elif state.get('sl_order_id'):
                     if self.mode == "LIVE_REAL":
                         self.cancel_zerodha_order(state['sl_order_id'])
@@ -2692,6 +2732,7 @@ class LiveManager:
                 state['unrealized'] = 0.0
                 state['above_entry_threshold'] = None
                 state['sl_order_id'] = None
+                state.pop('remaining_qty_override', None)
             return
             
         # Position Logic
@@ -2842,9 +2883,10 @@ class LiveManager:
             raw_new_sl = state['day_high'] * 0.9 if state['min_price'] <= state['day_high'] * 0.7 else state['day_high']
             new_sl = round_to_tick(raw_new_sl) if self.mode in ("LIVE", "LIVE_REAL") else raw_new_sl
 
+            sl_qty_2 = int(state.get('remaining_qty_override') or (2 * self.lot_size))
             if new_sl != old_sl:
                 state['current_sl'] = new_sl
-                if not self._sync_exchange_sl_order(opt_type, strike, 2 * self.lot_size, new_sl, current_time, state):
+                if not self._sync_exchange_sl_order(opt_type, strike, sl_qty_2, new_sl, current_time, state):
                     return
                 
             # Check SL
@@ -2852,12 +2894,12 @@ class LiveManager:
                 exit_fill_price = self._calc_paper_sl_fill(state, o_price, state['current_sl'])
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
-                    exit_fill_price = self._close_position_real(symbol, 2 * self.lot_size, state, exit_fill_price, cancel_first=False)
+                    exit_fill_price = self._close_position_real(symbol, sl_qty_2, state, exit_fill_price, cancel_first=False)
 
                 self._finalize_sl_exit(opt_type, strike, state, exit_fill_price, current_time)
                 
             # Check Target Lot 1
-            elif o_price <= state['target']:
+            elif state.get('target', 0.0) > 0 and o_price <= state['target']:
                 raw_ask = float(state.get('best_ask', 0.0) or 0.0) if self.mode == "LIVE" else 0.0
                 if self.mode == "LIVE" and raw_ask > 0:
                     exit_fill_price = round_to_tick(raw_ask)
@@ -2865,12 +2907,22 @@ class LiveManager:
                     exit_fill_price = round_to_tick(state['target']) if self.mode in ("LIVE", "LIVE_REAL") else state['target']
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
-                    res = self.place_zerodha_order(symbol, "BUY", 1 * self.lot_size, order_type="MARKET")
-                    if not res or res.get("status") in ("REJECTED", "CANCELLED"):
-                        self.add_log(f"🔴 [TARGET EXIT FAILED] {opt_type} {strike} Lot 1 exit failed ({res.get('status') if res else 'ERROR'}). Keeping SHORT_2_LOTS.")
+                    filled_l1, avg_l1 = self._execute_market_buy_with_sweep(symbol, 1 * self.lot_size, exit_fill_price)
+                    if filled_l1 == 0:
+                        self.add_log(f"🔴 [TARGET EXIT FAILED] {opt_type} {strike} Lot 1 BUY filled 0 qty. Keeping SHORT_2_LOTS.")
+                        record_runtime_anomaly("TARGET_EXIT_FAILED", {"leg": opt_type, "strike": strike})
                         return
-                    if res.get("filled_price", 0) > 0:
-                        exit_fill_price = res["filled_price"]
+                    if avg_l1 > 0:
+                        exit_fill_price = avg_l1
+                    if filled_l1 < self.lot_size:
+                        rem_qty = max(1, sl_qty_2 - filled_l1)
+                        state['remaining_qty_override'] = rem_qty
+                        state['target'] = 0.0
+                        record_runtime_anomaly("TARGET_PARTIAL_FILL", {"leg": opt_type, "strike": strike, "filled": filled_l1, "remaining": rem_qty})
+                        self.add_log(f"🚨 [TARGET_PARTIAL_FILL] {opt_type} {strike} exited only {filled_l1}/{self.lot_size} qty; syncing SL-L to exact {rem_qty} qty.")
+                        send_telegram_alert(f"🚨 <b>TARGET LOT 1 PARTIAL FILL</b>\n{opt_type} {strike}: Exited {filled_l1}/{self.lot_size} qty @ ₹{exit_fill_price:.2f}\nSL-L synced to remaining {rem_qty} qty.")
+                        self._sync_exchange_sl_order(opt_type, strike, rem_qty, state['current_sl'], current_time, state)
+                        return
                         
                 pnl, _, _ = self._record_trade_slice(
                     opt_type, strike, 1, state['entry_price'], exit_fill_price,
@@ -3629,15 +3681,55 @@ class LiveManager:
             r_ce = sum(float(t.get('pnl', 0.0)) - float(t.get('charges', 0.0)) for t in r_tr if t.get('type') == 'CE')
             r_pe = sum(float(t.get('pnl', 0.0)) - float(t.get('charges', 0.0)) for t in r_tr if t.get('type') == 'PE')
 
+            broker_verified = False
+            open_bot_qty = 0
+            if self.mode == "LIVE_REAL" and self.kite:
+                try:
+                    pos_data = self.kite.positions() or {}
+                    bot_syms = {}
+                    for leg_k in ('PE', 'CE'):
+                        k_strike = (self.strategy_state.get(leg_k) or {}).get('strike')
+                        if k_strike:
+                            bot_syms[self.get_option_symbol(k_strike, leg_k, current_time).split(':')[-1]] = leg_k
+                    other_open = []
+                    for p in pos_data.get("net", []):
+                        tsym = str(p.get("tradingsymbol", "") or "")
+                        nq = int(p.get("quantity", 0) or 0)
+                        if str(p.get("exchange", "")).upper() != "NFO" or nq == 0:
+                            continue
+                        if tsym in bot_syms:
+                            open_bot_qty += abs(nq)
+                            self.add_log(f"🚨 [EOD_BROKER_MISMATCH] Bot leg {tsym} still has net qty {nq} on Zerodha at EOD!")
+                            record_runtime_anomaly("EOD_BROKER_POSITION_OPEN", {"symbol": tsym, "net_qty": nq})
+                            if nq < 0:
+                                filled_eod, eod_px = self._execute_market_buy_with_sweep(f"NFO:{tsym}", abs(nq), 0.0)
+                                self.add_log(f"⚡ [EOD_SELF_HEAL] Auto-bought {filled_eod}/{abs(nq)} {tsym} @ ₹{eod_px:.2f} to flatten EOD orphan short.")
+                                record_runtime_anomaly("EOD_ORPHAN_SHORT_SELF_HEALED", {"symbol": tsym, "target_qty": abs(nq), "filled": filled_eod, "avg_px": eod_px})
+                                send_telegram_alert(f"🚨 <b>EOD ORPHAN SHORT AUTO-CLOSED</b>\nSymbol: <code>{tsym}</code>\nClosed: {filled_eod}/{abs(nq)} @ ₹{eod_px:.2f}")
+                            else:
+                                send_telegram_alert(f"🚨 <b>EOD BROKER MISMATCH</b>\nBot symbol <code>{tsym}</code> has net qty {nq} on Zerodha!")
+                        elif tsym.startswith("NIFTY"):
+                            other_open.append({"symbol": tsym, "qty": nq})
+                    if other_open:
+                        self.add_log(f"ℹ️ [EOD BROKER CHECK] Non-bot NIFTY positions left untouched: {other_open}")
+                    broker_verified = True
+                except Exception as be:
+                    self.add_log(f"⚠️ [EOD BROKER CHECK FAILED] {be}")
+                    record_runtime_anomaly("EOD_BROKER_CHECK_FAILED", {"error": str(be)})
+
             kb = load_symbol_knowledge()
             hist = kb.setdefault("daily_telemetry", [])
             hist = [h for h in hist if h.get("date") != today_str]
-            hist.append({
+            entry_rec = {
                 "date": today_str, "mode": self.mode, "trades": len(today_tr),
                 "gross_pnl": round(g_day, 2), "charges": round(c_day, 2), "net_pnl": round(n_day, 2),
                 "ce_net": round(ce_day, 2), "pe_net": round(pe_day, 2),
                 "rolling10_ce_net": round(r_ce, 2), "rolling10_pe_net": round(r_pe, 2),
-            })
+            }
+            if self.mode == "LIVE_REAL":
+                entry_rec["broker_verified"] = broker_verified
+                entry_rec["open_bot_qty"] = open_bot_qty
+            hist.append(entry_rec)
             kb["daily_telemetry"] = hist[-60:]
             save_symbol_knowledge(kb)
 
