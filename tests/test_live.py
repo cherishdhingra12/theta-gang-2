@@ -2058,6 +2058,243 @@ class TestLiveFeedEngine(unittest.TestCase):
             client.get('/logout')
             self.assertEqual(client.get('/api/live/config').status_code, 401)
 
+    def test_per_leg_lock_isolation_pe_slow_poll_does_not_block_ce(self):
+        """Phase 1: Holding PE per-leg lock must never block CE leg processing or manager.lock readers."""
+        import threading
+        mgr = LiveManager()
+        pe_locked = threading.Event()
+        release_pe = threading.Event()
+        ce_acquired = threading.Event()
+
+        def hold_pe():
+            with mgr._get_leg_lock('PE'):
+                pe_locked.set()
+                release_pe.wait(timeout=2.0)
+
+        t = threading.Thread(target=hold_pe)
+        t.start()
+        try:
+            self.assertTrue(pe_locked.wait(timeout=1.0))
+            got_ce = mgr._get_leg_lock('CE').acquire(timeout=0.3)
+            try:
+                self.assertTrue(got_ce, "CE lock was blocked by PE leg lock")
+                if got_ce:
+                    ce_acquired.set()
+            finally:
+                if got_ce:
+                    mgr._get_leg_lock('CE').release()
+            self.assertTrue(ce_acquired.is_set())
+            got_mgr_lock = mgr.lock.acquire(timeout=0.3)
+            try:
+                self.assertTrue(got_mgr_lock, "manager.lock was blocked by PE leg lock")
+            finally:
+                if got_mgr_lock:
+                    mgr.lock.release()
+        finally:
+            release_pe.set()
+            t.join(timeout=2.0)
+
+    def test_immediate_persist_state_realized_charges_and_target_field(self):
+        """Phase 1: Entry & Target immediately persist state including realized_charges, circuit breaker & target."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.capital = 500000.0
+        mgr.lot_size = 65
+        mgr.resting_limit_entries = False
+        mgr.realistic_paper_charges = True
+        mgr.kite = MagicMock()
+        mgr.kite.basket_order_margins.return_value = {"final": {"total": 180000.0}}
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 10, 10, 15, 0))
+        mgr.simulated_dt = now
+        mgr.strategy_state = {'CE': mgr._new_leg_state(), 'PE': mgr._new_leg_state()}
+        mgr.strategy_state['PE'].update({'strike': 25850, 'day_high': 200.0, 'price': 200.0, 'open_premium': 195.0, 'above_entry_threshold': True})
+
+        with patch('live_feed.live_manager', mgr):
+            mgr._evaluate_strategy_for_leg('PE', 180.0, 200.0, 180.0, now)
+            self.assertEqual(mgr.strategy_state['PE']['position'], 'SHORT_2_LOTS')
+            persisted = live_feed.load_live_state()
+            self.assertIsNotNone(persisted)
+            self.assertEqual(persisted['strategy_state']['PE']['position'], 'SHORT_2_LOTS')
+            self.assertIn('circuit_breaker_tripped', persisted)
+            self.assertIn('realized_charges', persisted)
+
+            now2 = now + datetime.timedelta(minutes=2)
+            mgr.simulated_dt = now2
+            mgr._evaluate_strategy_for_leg('PE', 120.0, 200.0, 120.0, now2)
+            self.assertEqual(mgr.strategy_state['PE']['position'], 'SHORT_1_LOT')
+            persisted2 = live_feed.load_live_state()
+            self.assertGreater(persisted2['realized_charges'], 0.0)
+            trades = live_feed.load_live_trades()
+            self.assertEqual(len(trades), 1)
+            self.assertIn('target', trades[0])
+            self.assertGreater(trades[0]['target'], 0.0)
+
+    def test_sync_session_loads_ledger_before_reconcile_and_rounds_tick(self):
+        """Phase 1: _sync_session restores live_trades & rounds recomputed SL/target to 0.05 ticks before reconciling."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE_REAL"
+        mgr.capital = 500000.0
+        mgr.lot_size = 65
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 10, 11, 0, 0))
+        today_str = now.strftime('%Y-%m-%d')
+
+        with open(live_feed.TRADES_PATH, 'w') as f:
+            json.dump([
+                {'date': today_str, 'type': 'PE', 'pnl': 3200.0, 'charges': 95.0, 'reason': 'Target (Lot 1)', 'reentry': 1, 'target': 120.0},
+            ], f)
+        live_feed.save_live_state({
+            'date': today_str,
+            'realized_pnl': 3200.0,
+            'realized_charges': 95.0,
+            'strategy_state': {
+                'PE': {'day_high': 187.33, 'entry_count': 1, 'position': 'SHORT_2_LOTS', 'entry_price': 168.6, 'current_sl': 187.35, 'target': 0.0, 'min_price': 155.0, 'strike': 25850, 'price': 160.0},
+                'CE': {'day_high': 150.0, 'entry_count': 0, 'position': None, 'entry_price': 0.0, 'current_sl': 0.0, 'target': 0.0, 'min_price': float('inf'), 'strike': 25650, 'price': 140.0},
+            }
+        })
+
+        import pandas as pd
+        bars = pd.DataFrame([
+            {'Datetime': ist.localize(datetime.datetime(2026, 12, 10, 9, 30)), 'Open': 25750.0, 'High': 25760.0, 'Low': 25740.0, 'Close': 25750.0}
+        ])
+        mgr.kite = MagicMock()
+        mgr.kite.quote.return_value = {
+            'NSE:NIFTY 50': {'last_price': 25750.0},
+            'NFO:NIFTY26D1525850PE': {'last_price': 160.0, 'ohlc': {'high': 187.33, 'open': 180.0}},
+            'NFO:NIFTY26D1525650CE': {'last_price': 140.0, 'ohlc': {'high': 150.0, 'open': 145.0}},
+        }
+        mgr.kite.positions.return_value = {'net': [
+            {'exchange': 'NFO', 'tradingsymbol': 'NIFTY26D1525850PE', 'quantity': -130, 'average_price': 168.6}
+        ]}
+        mgr.kite.orders.return_value = []
+        call_order = []
+        orig_reconcile = mgr._reconcile_broker_state_on_sync
+
+        def spy_reconcile(ct):
+            call_order.append(('reconcile', round(mgr.realized_pnl, 2), mgr.strategy_state['PE']['target_win_locked']))
+            return orig_reconcile(ct)
+
+        with patch('engine.download_nifty_spot_data', return_value=bars), \
+             patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch.object(mgr, '_reconcile_broker_state_on_sync', side_effect=spy_reconcile):
+            mgr._sync_session(now)
+
+        self.assertEqual(len(call_order), 1)
+        self.assertEqual(call_order[0], ('reconcile', 3200.0, True))
+        # Rounded to nearest 0.05 tick
+        pe_sl = mgr.strategy_state['PE']['current_sl']
+        pe_tgt = mgr.strategy_state['PE']['target']
+        self.assertAlmostEqual(round(pe_sl * 20) / 20.0, pe_sl, places=4)
+        self.assertAlmostEqual(round(pe_tgt * 20) / 20.0, pe_tgt, places=4)
+
+    def test_reconcile_live_broker_drift_clears_stale_and_adopts_orphan(self):
+        """Phase 1: 60s LIVE_REAL drift check clears stale local PE and adopts + arms SL for orphan CE short."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE_REAL"
+        mgr.lot_size = 65
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 10, 11, 30, 0))
+        mgr.strategy_state = {'CE': mgr._new_leg_state(), 'PE': mgr._new_leg_state()}
+        mgr.strategy_state['PE'].update({'strike': 25850, 'position': 'SHORT_2_LOTS', 'day_high': 200.0, 'sl_order_id': 'OLD_SL'})
+        mgr.strategy_state['CE'].update({'strike': 25650, 'position': None, 'day_high': 180.0, 'price': 155.0})
+
+        mgr.kite = MagicMock()
+        mgr.kite.positions.return_value = {'net': [
+            {'exchange': 'NFO', 'tradingsymbol': 'NIFTY26D1525650CE', 'quantity': -130, 'average_price': 161.25}
+        ]}
+        mgr.kite.orders.return_value = []
+        mgr.kite.place_order.return_value = 'ORPHAN_SL_ORD_1'
+
+        with patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch('live_feed.send_telegram_alert'):
+            mgr.reconcile_live_broker_drift(now)
+
+        self.assertIsNone(mgr.strategy_state['PE']['position'])
+        self.assertEqual(mgr.strategy_state['CE']['position'], 'SHORT_2_LOTS')
+        self.assertEqual(mgr.strategy_state['CE']['sl_order_id'], 'ORPHAN_SL_ORD_1')
+        anomalies = [a['category'] for a in live_feed.load_symbol_knowledge().get('anomalies', [])]
+        self.assertIn('STATE_BROKER_DIVERGENCE_HEALED', anomalies)
+        self.assertIn('ORPHAN_BROKER_SHORT_ADOPTED_AND_PROTECTED', anomalies)
+
+    def test_single_source_env_migrates_plaintext_config_secrets(self):
+        """Phase 4.1: load_strategy_config removes plaintext secrets from config.json and stores them in .env."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.json')
+            env_path = os.path.join(tmp, '.env')
+            with open(cfg_path, 'w') as f:
+                json.dump({'mode': 'LIVE', 'kite_password': 'secret_pw_123', 'kite_api_secret': 'sec_key_xyz'}, f)
+
+            orig_cfg = live_feed.CONFIG_PATH
+            live_feed.CONFIG_PATH = cfg_path
+            try:
+                clean_env = {k: v for k, v in os.environ.items() if k not in ('KITE_PASSWORD', 'KITE_API_SECRET')}
+                with patch.dict(os.environ, clean_env, clear=True):
+                    cfg = live_feed.load_strategy_config()
+                    self.assertEqual(cfg['kite_password'], 'secret_pw_123')
+                    self.assertEqual(os.environ.get('KITE_PASSWORD'), 'secret_pw_123')
+                with open(cfg_path, 'r') as f:
+                    on_disk = json.load(f)
+                self.assertNotIn('kite_password', on_disk)
+                self.assertNotIn('kite_api_secret', on_disk)
+                self.assertTrue(os.path.exists(env_path))
+                with open(env_path, 'r') as f:
+                    env_txt = f.read()
+                self.assertIn('KITE_PASSWORD=secret_pw_123', env_txt)
+            finally:
+                live_feed.CONFIG_PATH = orig_cfg
+
+    def test_eod_ledger_backup_zip_and_scheduler_memory_warning(self):
+        """Phase 4: EOD creates 30-day rotated backup zip & uploads via Telegram; Scheduler warns <120 MiB RAM."""
+        import zipfile
+        mgr = LiveManager()
+        today_str = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%Y-%m-%d')
+        with open(live_feed.TRADES_PATH, 'w') as f:
+            json.dump([{'date': today_str, 'type': 'PE', 'pnl': 1500.0, 'charges': 80.0}], f)
+        with open(live_feed.CONFIG_PATH, 'w') as f:
+            json.dump({'mode': 'LIVE', 'capital': 500000.0}, f)
+
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 10, 15, 26, 0))
+        with patch('live_feed.send_telegram_alert'), \
+             patch('live_feed.send_telegram_document_async') as mock_doc:
+            mgr._run_eod_self_audit(now)
+
+        backup_dir = os.path.join(os.path.dirname(live_feed.TRADES_PATH), '_backups')
+        zips = [fn for fn in os.listdir(backup_dir) if fn.endswith('.zip')]
+        self.assertEqual(len(zips), 1)
+        mock_doc.assert_called_once()
+        with zipfile.ZipFile(os.path.join(backup_dir, zips[0]), 'r') as zf:
+            names = zf.namelist()
+            self.assertIn('live_trades.json', names)
+            self.assertIn('config_sanitized.json', names)
+
+        # Test Scheduler Linux /proc/meminfo pressure warning (proxy only /proc/meminfo reads)
+        from scheduler import AutoPilotScheduler
+        sched = AutoPilotScheduler(mgr)
+        sched._last_mem_check_mono = -1000.0
+        sched._last_low_mem_alert_mono = -5000.0
+        fake_mem = "MemTotal: 980000 kB\nMemAvailable: 65536 kB\n"
+        import builtins
+        import io
+        real_open = builtins.open
+
+        real_exists = os.path.exists
+
+        def selective_open(file, *args, **kwargs):
+            if str(file) == '/proc/meminfo':
+                return io.StringIO(fake_mem)
+            return real_open(file, *args, **kwargs)
+
+        with patch('scheduler.os.path.exists', side_effect=lambda p: True if str(p) == '/proc/meminfo' else real_exists(p)), \
+             patch('builtins.open', side_effect=selective_open), \
+             patch('live_feed.send_telegram_alert') as mock_mem_tg:
+            sched._check_memory_pressure()
+        mock_mem_tg.assert_called_once()
+        anomalies = [a['category'] for a in live_feed.load_symbol_knowledge().get('anomalies', [])]
+        self.assertIn('LOW_MEMORY_WARNING', anomalies)
+
 
 if __name__ == '__main__':
     unittest.main()

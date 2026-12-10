@@ -201,6 +201,7 @@ body {
 
 .form-group.half {
     flex: 1;
+    min-width: 0;
 }
 
 /* Input Fields Styling */
@@ -210,6 +211,8 @@ select {
     background-color: var(--bg-primary);
     border: 1px solid var(--border-color);
     border-radius: var(--radius-sm);
+    box-sizing: border-box;
+    width: 100%;
     color: var(--text-primary);
     font-family: var(--font-body);
     font-size: 13px;

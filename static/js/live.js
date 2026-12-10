@@ -428,7 +428,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (data.event === 'tick') {
                 handleTick(data);
             } else if (data.event === 'status') {
-                handleStatus(data.status, data.log, data.logs, data.mode, data.auto_pilot, data.feed_source);
+                handleStatus(data.status, data.log, data.logs, data.mode, data.auto_pilot, data.feed_source, data.expiry, data.account);
                 if (data.market_status) {
                     handleMarketStatus(data.market_status);
                 }
@@ -770,8 +770,52 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function updateFeedModeBadge(mode, feedSource) {
+        if (!feedModeBadge || !feedModeText) return;
+        let feedText = 'MOCK SIMULATION';
+        if (mode === 'LIVE_REAL') {
+            feedText = '⚡ LIVE REAL MONEY';
+            feedModeBadge.style.borderColor = '#EF4444';
+            feedModeBadge.style.color = '#EF4444';
+        } else if (mode === 'LIVE') {
+            if (feedSource === 'ZERODHA') {
+                feedText = 'PAPER TRADING (Zerodha)';
+            } else if (feedSource === 'NSE') {
+                feedText = 'PAPER TRADING (NSE Web)';
+            } else {
+                feedText = 'PAPER TRADING MODE';
+            }
+            feedModeBadge.style.borderColor = '#3B82F6';
+            feedModeBadge.style.color = '#60A5FA';
+        } else {
+            feedModeBadge.style.borderColor = '';
+            feedModeBadge.style.color = '';
+        }
+        feedModeText.textContent = feedText;
+    }
+
+    function applyAccountSummary(account) {
+        if (!account) return;
+        if (liveNetEquity && account.balance !== undefined) {
+            liveNetEquity.textContent = formatINR(account.balance);
+        }
+        if (liveRealizedPnl) {
+            const realized = account.net_realized_pnl !== undefined ? account.net_realized_pnl : (account.realized_pnl || 0);
+            liveRealizedPnl.textContent = formatINR(realized);
+            liveRealizedPnl.className = realized >= 0 ? 'live-acc-value text-green' : 'live-acc-value text-red';
+            if (account.charges !== undefined) {
+                liveRealizedPnl.title = `Gross: ${formatINR(account.realized_pnl || 0)} | Charges: -${formatINR(account.charges)}`;
+            }
+        }
+        if (liveUnrealizedPnl && account.unrealized_pnl !== undefined) {
+            const unrl = account.unrealized_pnl || 0;
+            liveUnrealizedPnl.textContent = formatINR(unrl);
+            liveUnrealizedPnl.className = unrl >= 0 ? 'live-acc-value text-green' : 'live-acc-value text-red';
+        }
+    }
+
     // Handle status events from stream
-    function handleStatus(status, log, historicalLogs, mode, autoPilotEnabled, feedSource) {
+    function handleStatus(status, log, historicalLogs, mode, autoPilotEnabled, feedSource, expiry, account) {
         statusText.textContent = status;
         statusDot.className = 'pulse-dot';
         
@@ -779,6 +823,15 @@ document.addEventListener('DOMContentLoaded', () => {
             liveManagerRunningState = false;
             statusDot.classList.add('status-stopped-dot');
             resetLiveUI();
+            if (mode) {
+                updateFeedModeBadge(mode, feedSource);
+            }
+            if (expiry && liveExpiry) {
+                liveExpiry.textContent = expiry;
+            }
+            if (account) {
+                applyAccountSummary(account);
+            }
         } else if (status === 'RUNNING' || status === 'FEED_DISRUPTED') {
             liveManagerRunningState = true;
             if (status === 'RUNNING') {
@@ -795,27 +848,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // Disable inputs
             toggleInputs(true);
             
-            // Update Feed Mode Text and Badge
-            let feedText = 'MOCK SIMULATION';
-            if (mode === 'LIVE_REAL') {
-                feedText = '⚡ LIVE REAL MONEY';
-                feedModeBadge.style.borderColor = '#EF4444';
-                feedModeBadge.style.color = '#EF4444';
-            } else if (mode === 'LIVE') {
-                if (feedSource === 'ZERODHA') {
-                    feedText = 'PAPER TRADING (Zerodha)';
-                } else if (feedSource === 'NSE') {
-                    feedText = 'PAPER TRADING (NSE Web)';
-                } else {
-                    feedText = 'PAPER TRADING MODE';
-                }
-                feedModeBadge.style.borderColor = '#3B82F6';
-                feedModeBadge.style.color = '#60A5FA';
-            } else {
-                feedModeBadge.style.borderColor = '';
-                feedModeBadge.style.color = '';
+            updateFeedModeBadge(mode, feedSource);
+            if (expiry && liveExpiry) {
+                liveExpiry.textContent = expiry;
             }
-            feedModeText.textContent = feedText;
+            if (account) {
+                applyAccountSummary(account);
+            }
             
             // Initialize chart if needed
             if (!liveChart) {

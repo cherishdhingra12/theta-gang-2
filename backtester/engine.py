@@ -5,6 +5,11 @@ import numpy as np
 import yfinance as yf
 import os
 
+try:
+    from storage import round_to_tick, calculate_zerodha_option_charges
+except ImportError:
+    from live_bot.storage import round_to_tick, calculate_zerodha_option_charges
+
 # ----------------------------------------------------
 # 1. Option Pricing Utilities (Black-Scholes-Merton)
 # ----------------------------------------------------
@@ -232,14 +237,45 @@ def get_trailed_sl(min_price, X):
     else:
         return X  # Initial SL is the day high X
 
+def _make_trade_record(date, opt_type, strike, entry_time, entry_price, dt, exit_price, lots, lot_size, reason, day_high, entry_count, slippage_pts=0.0, brokerage_per_order=0.0, realistic_charges=True):
+    """Build one serialized backtest trade slice with optional slippage and Zerodha statutory charges."""
+    exit_eff = float(exit_price) + float(slippage_pts or 0.0)
+    pnl_points = (float(entry_price) - exit_eff) * lots
+    gross_pnl = pnl_points * lot_size
+    if realistic_charges:
+        charges = calculate_zerodha_option_charges(float(entry_price), exit_eff, lots, lot_size)
+    elif brokerage_per_order and brokerage_per_order > 0:
+        charges = float(brokerage_per_order) * 2.0
+    else:
+        charges = 0.0
+    net_pnl = gross_pnl - charges
+    return {
+        'Date': date,
+        'Type': opt_type,
+        'Strike': strike,
+        'EntryTime': entry_time.strftime('%H:%M'),
+        'EntryPrice': round(float(entry_price), 2),
+        'ExitTime': dt.strftime('%H:%M'),
+        'ExitPrice': round(exit_eff, 2),
+        'Lots': lots,
+        'PnLPoints': round(pnl_points, 2),
+        'GrossPnL': round(gross_pnl, 2),
+        'Charges': round(charges, 2),
+        'PnL': round(net_pnl, 2),
+        'Reason': reason,
+        'DayHigh': round(float(day_high), 2),
+        'ReEntryNum': entry_count,
+    }
+
+
 def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_ce=-100,
                  entry_discount=0.10, lot_1_target_pct=0.40, max_reentries=5,
-                 lot_size=75, iv=0.15, r=0.07, slippage_pts=0.0, brokerage_per_order=0.0,
-                 runaway_block_pct=0.0, runaway_unlock=False, max_consec_sl=0,
+                 lot_size=65, iv=0.15, r=0.07, slippage_pts=0.0, brokerage_per_order=0.0,
+                 runaway_block_pct=0.50, runaway_unlock=True, max_consec_sl=2,
                  lock_leg_after_target_win=True, post_sl_cooldown_seconds=20,
-                 entry_cutoff_time='14:15'):
+                 entry_cutoff_time='14:15', realistic_charges=True):
     """
-    Runs the intraday options selling strategy backtest.
+    Runs the intraday options selling strategy backtest with live Phase B parity.
     df: 1-minute OHLCV spot dataframe.
     strategy_type: 'PE_SELL', 'CE_SELL', or 'BOTH'
     """
@@ -249,7 +285,11 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
         modes.append('PE')
     if strategy_type in ['CE_SELL', 'BOTH']:
         modes.append('CE')
-        
+
+    if df.empty:
+        return []
+
+    df = df.copy()
     trades = []
     cutoff_t = None
     if entry_cutoff_time:
@@ -258,7 +298,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
             cutoff_t = datetime.time(parts[0], parts[1], parts[2] if len(parts) > 2 else 0)
         except Exception:
             cutoff_t = datetime.time(14, 15)
-    
+
     # Group by date (using local IST date)
     df['Date'] = df['Datetime'].dt.date
     grouped = df.groupby('Date')
@@ -365,29 +405,17 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                             lot2_exit_price = exit_price
                             lot1_exit_time = dt
                             lot2_exit_time = dt
-                            pnl_points = (entry_price - exit_price) * 2
-                            trades.append({
-                                'Date': date, 'Type': opt_type, 'Strike': strike,
-                                'EntryTime': entry_time.strftime('%H:%M'), 'EntryPrice': round(entry_price, 2),
-                                'ExitTime': dt.strftime('%H:%M'), 'ExitPrice': round(exit_price, 2),
-                                'Lots': 2, 'PnLPoints': round(pnl_points, 2),
-                                'PnL': round(pnl_points * lot_size, 2),
-                                'Reason': 'Square-off (15:15)', 'DayHigh': round(day_high, 2),
-                                'ReEntryNum': entry_count
-                            })
+                            trades.append(_make_trade_record(
+                                date, opt_type, strike, entry_time, entry_price, dt, exit_price, 2, lot_size,
+                                'Square-off (15:15)', day_high, entry_count, slippage_pts, brokerage_per_order, realistic_charges,
+                            ))
                         elif position == 'SHORT_1_LOT':
                             lot2_exit_price = exit_price
                             lot2_exit_time = dt
-                            pnl_points = (entry_price - exit_price)
-                            trades.append({
-                                'Date': date, 'Type': opt_type, 'Strike': strike,
-                                'EntryTime': entry_time.strftime('%H:%M'), 'EntryPrice': round(entry_price, 2),
-                                'ExitTime': dt.strftime('%H:%M'), 'ExitPrice': round(exit_price, 2),
-                                'Lots': 1, 'PnLPoints': round(pnl_points, 2),
-                                'PnL': round(pnl_points * lot_size, 2),
-                                'Reason': 'Square-off (15:15)', 'DayHigh': round(day_high, 2),
-                                'ReEntryNum': entry_count
-                            })
+                            trades.append(_make_trade_record(
+                                date, opt_type, strike, entry_time, entry_price, dt, exit_price, 1, lot_size,
+                                'Square-off (15:15)', day_high, entry_count, slippage_pts, brokerage_per_order, realistic_charges,
+                            ))
                         position = None
                     break # No more trading today
                 
@@ -473,17 +501,11 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         lot2_exit_price = exit_price
                         lot1_exit_time = dt
                         lot2_exit_time = dt
-                        pnl_points = (entry_price - exit_price) * 2
-                        
-                        trades.append({
-                            'Date': date, 'Type': opt_type, 'Strike': strike,
-                            'EntryTime': entry_time.strftime('%H:%M'), 'EntryPrice': round(entry_price, 2),
-                            'ExitTime': dt.strftime('%H:%M'), 'ExitPrice': round(exit_price, 2),
-                            'Lots': 2, 'PnLPoints': round(pnl_points, 2),
-                            'PnL': round(pnl_points * lot_size, 2),
-                            'Reason': 'Stop Loss (Shifted)' if current_sl < day_high else 'Stop Loss (Initial)', 'DayHigh': round(day_high, 2),
-                            'ReEntryNum': entry_count
-                        })
+                        trades.append(_make_trade_record(
+                            date, opt_type, strike, entry_time, entry_price, dt, exit_price, 2, lot_size,
+                            'Stop Loss (Shifted)' if current_sl < day_high else 'Stop Loss (Initial)', day_high, entry_count,
+                            slippage_pts, brokerage_per_order, realistic_charges,
+                        ))
                         
                         # Set up for re-entry: current day high updates
                         day_high = max(day_high, o_high)
@@ -506,17 +528,11 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         lot2_exit_price = exit_price
                         lot1_exit_time = dt
                         lot2_exit_time = dt
-                        pnl_points = (entry_price - exit_price) * 2
-                        
-                        trades.append({
-                            'Date': date, 'Type': opt_type, 'Strike': strike,
-                            'EntryTime': entry_time.strftime('%H:%M'), 'EntryPrice': round(entry_price, 2),
-                            'ExitTime': dt.strftime('%H:%M'), 'ExitPrice': round(exit_price, 2),
-                            'Lots': 2, 'PnLPoints': round(pnl_points, 2),
-                            'PnL': round(pnl_points * lot_size, 2),
-                            'Reason': 'Stop Loss (Shifted)' if current_sl < day_high else 'Stop Loss (Initial)', 'DayHigh': round(day_high, 2),
-                            'ReEntryNum': entry_count
-                        })
+                        trades.append(_make_trade_record(
+                            date, opt_type, strike, entry_time, entry_price, dt, exit_price, 2, lot_size,
+                            'Stop Loss (Shifted)' if current_sl < day_high else 'Stop Loss (Initial)', day_high, entry_count,
+                            slippage_pts, brokerage_per_order, realistic_charges,
+                        ))
                         
                         # Set up for re-entry
                         day_high = max(day_high, o_high)
@@ -536,17 +552,11 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         # Lot 1 Target Hit!
                         lot1_exit_price = lot1_target
                         lot1_exit_time = dt
-                        pnl_l1 = (entry_price - lot1_target)
-                        
-                        trades.append({
-                            'Date': date, 'Type': opt_type, 'Strike': strike,
-                            'EntryTime': entry_time.strftime('%H:%M'), 'EntryPrice': round(entry_price, 2),
-                            'ExitTime': dt.strftime('%H:%M'), 'ExitPrice': round(lot1_target, 2),
-                            'Lots': 1, 'PnLPoints': round(pnl_l1, 2),
-                            'PnL': round(pnl_l1 * lot_size, 2),
-                            'Reason': 'Target (Lot 1)', 'DayHigh': round(day_high, 2),
-                            'ReEntryNum': entry_count
-                        })
+                        trades.append(_make_trade_record(
+                            date, opt_type, strike, entry_time, entry_price, dt, lot1_target, 1, lot_size,
+                            'Target (Lot 1)', day_high, entry_count,
+                            slippage_pts, brokerage_per_order, realistic_charges,
+                        ))
                         
                         # Reset consecutive losses on profit target hit
                         consec_sl = 0
@@ -570,17 +580,11 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         exit_price = current_sl
                         lot2_exit_price = exit_price
                         lot2_exit_time = dt
-                        pnl_l2 = (entry_price - exit_price)
-                        
-                        trades.append({
-                            'Date': date, 'Type': opt_type, 'Strike': strike,
-                            'EntryTime': entry_time.strftime('%H:%M'), 'EntryPrice': round(entry_price, 2),
-                            'ExitTime': dt.strftime('%H:%M'), 'ExitPrice': round(exit_price, 2),
-                            'Lots': 1, 'PnLPoints': round(pnl_l2, 2),
-                            'PnL': round(pnl_l2 * lot_size, 2),
-                            'Reason': 'Trailing Stop Loss', 'DayHigh': round(day_high, 2),
-                            'ReEntryNum': entry_count
-                        })
+                        trades.append(_make_trade_record(
+                            date, opt_type, strike, entry_time, entry_price, dt, exit_price, 1, lot_size,
+                            'Trailing Stop Loss', day_high, entry_count,
+                            slippage_pts, brokerage_per_order, realistic_charges,
+                        ))
                         
                         # Set up for re-entry
                         day_high = max(day_high, o_high)
@@ -594,7 +598,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
 # 4. Performance Metrics Aggregator
 # ----------------------------------------------------
 
-def generate_performance_metrics(trades, lot_size=75, initial_capital=200000.0):
+def generate_performance_metrics(trades, lot_size=65, initial_capital=200000.0):
     """
     Calculates key performance metrics from the list of executed trades.
     """

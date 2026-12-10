@@ -25,7 +25,7 @@ COPYFILE_DISABLE=1 tar \
     --exclude='._*' \
     -cf - app.py requirements.txt backtester live_bot static templates tests deploy \
     | ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" \
-        "tar -xf - -C '$REMOTE_DIR' && find '$REMOTE_DIR' -name '._*' -delete && cd '$REMOTE_DIR' && ./venv/bin/python -u -m unittest tests/test_live.py tests/test_engine.py tests/test_holidays.py -v"
+        "tar -xf - -C '$REMOTE_DIR' && find '$REMOTE_DIR' -name '._*' -delete && cd '$REMOTE_DIR' && ./venv/bin/python -u -m unittest discover -s tests -v"
 
 echo "=== RESTARTING nifty-bot.service ==="
 ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "sudo systemctl restart nifty-bot.service && sleep 2 && systemctl is-active nifty-bot.service"

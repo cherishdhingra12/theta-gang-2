@@ -11,6 +11,8 @@ import hmac
 import html
 import queue
 import json
+import traceback
+from urllib.parse import urlparse
 import pytz
 
 def load_env_file():
@@ -131,6 +133,52 @@ def logout():
     session.clear()
     return redirect('/login')
 
+def _csrf_origin_valid():
+    if (request.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+        return False
+    origin_or_ref = request.headers.get('Origin') or request.headers.get('Referer')
+    if not origin_or_ref:
+        return False
+    actual_host = (urlparse(origin_or_ref).hostname or '').lower()
+    allowed_hosts = {
+        h.strip().split(':', 1)[0].lower()
+        for h in (request.host or '', request.headers.get('X-Forwarded-Host') or '')
+        if h and h.strip()
+    }
+    return bool(actual_host and actual_host in allowed_hosts)
+
+def _internal_error(context, exc):
+    print(f"ERROR [{context}]: {exc}")
+    traceback.print_exc()
+    return jsonify({'error': 'Internal server error processing request.'}), 500
+
+def _get_stopped_hydration(live_mgr, now_ist=None):
+    from live_feed import load_strategy_config, get_today_trade_summary
+    config = load_strategy_config()
+    now_ist = now_ist or datetime.datetime.now(pytz.timezone('Asia/Kolkata'))
+    configured_mode = str(config.get('mode', live_mgr.mode) or live_mgr.mode)
+    configured_capital = float(config.get('capital', live_mgr.capital) or live_mgr.capital)
+    configured_lot_size = int(config.get('lot_size', live_mgr.lot_size) or live_mgr.lot_size)
+    today = get_today_trade_summary(now_ist.strftime('%Y-%m-%d'))
+    expiry_dt = live_mgr.get_nearest_nifty_expiry(now_ist)
+    expiry_str = expiry_dt.strftime('%d-%b-%Y') if expiry_dt else None
+    balance = round(configured_capital + today['net_realized_pnl'], 2)
+    return {
+        'config': config,
+        'mode': configured_mode,
+        'capital': configured_capital,
+        'lot_size': configured_lot_size,
+        'today': today,
+        'expiry_str': expiry_str,
+        'account': {
+            'balance': balance,
+            'realized_pnl': today['realized_pnl'],
+            'charges': today['charges'],
+            'net_realized_pnl': today['net_realized_pnl'],
+            'unrealized_pnl': 0.0,
+        },
+    }
+
 @app.before_request
 def require_authentication():
     if request.endpoint in ('static', 'login', 'logout'):
@@ -140,10 +188,14 @@ def require_authentication():
         return
     expected_user = os.environ.get('BASIC_AUTH_USER', 'admin')
     sess_user = session.get('authenticated_user')
-    if isinstance(sess_user, str) and hmac.compare_digest(sess_user.encode('utf-8'), expected_user.encode('utf-8')):
-        return
     auth = request.authorization
     if auth and check_auth(auth.username, auth.password):
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and (request.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+            return jsonify({'error': 'Cross-site request blocked.'}), 403
+        return
+    if isinstance(sess_user, str) and hmac.compare_digest(sess_user.encode('utf-8'), expected_user.encode('utf-8')):
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and not _csrf_origin_valid():
+            return jsonify({'error': 'CSRF origin validation failed.'}), 403
         return
     if request.method == 'GET' and not request.path.startswith('/api/') and request.accept_mimetypes.accept_html:
         return redirect(url_for('login', next=request.full_path.rstrip('?')))
@@ -189,7 +241,10 @@ def api_backtest():
         if df.empty:
             return jsonify({'error': 'No market data could be fetched or simulated.'}), 400
             
-        # Run backtest
+        from live_feed import load_strategy_config
+        cfg = load_strategy_config()
+
+        # Run backtest with Phase B live-parity guardrails by default (overridable by request)
         trades = run_backtest(
             df=df,
             strategy_type=strategy_type,
@@ -200,7 +255,14 @@ def api_backtest():
             max_reentries=max_reentries,
             lot_size=lot_size,
             iv=iv,
-            r=r
+            r=r,
+            runaway_block_pct=float(data.get('runaway_block_pct', cfg.get('runaway_block_pct', 50.0))) / 100.0,
+            runaway_unlock=bool(data.get('runaway_unlock_on_reversion', cfg.get('runaway_unlock_on_reversion', True))),
+            max_consec_sl=int(data.get('max_consec_sl', 2 if cfg.get('enable_2sl_trend_freeze', True) else 0)),
+            lock_leg_after_target_win=bool(data.get('lock_leg_after_target_win', cfg.get('lock_leg_after_target_win', True))),
+            post_sl_cooldown_seconds=int(data.get('post_sl_cooldown_seconds', cfg.get('post_sl_cooldown_seconds', 20))),
+            entry_cutoff_time=str(data.get('entry_cutoff_time', cfg.get('entry_cutoff_time', '14:15')) or ''),
+            realistic_charges=bool(data.get('realistic_charges', cfg.get('realistic_paper_charges', True))),
         )
         
         # Calculate performance metrics
@@ -214,9 +276,7 @@ def api_backtest():
         return jsonify(metrics)
         
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/backtest', e)
 
 @app.route('/api/upload-csv', methods=['POST'])
 def api_upload_csv():
@@ -264,7 +324,10 @@ def api_upload_csv():
             
         df = df.sort_values('Datetime').reset_index(drop=True)
         
-        # Run backtest
+        from live_feed import load_strategy_config
+        cfg = load_strategy_config()
+
+        # Run backtest with Phase B live-parity guardrails by default
         trades = run_backtest(
             df=df,
             strategy_type=strategy_type,
@@ -275,7 +338,14 @@ def api_upload_csv():
             max_reentries=max_reentries,
             lot_size=lot_size,
             iv=iv,
-            r=r
+            r=r,
+            runaway_block_pct=float(request.form.get('runaway_block_pct', cfg.get('runaway_block_pct', 50.0))) / 100.0,
+            runaway_unlock=bool(cfg.get('runaway_unlock_on_reversion', True)),
+            max_consec_sl=2 if cfg.get('enable_2sl_trend_freeze', True) else 0,
+            lock_leg_after_target_win=bool(cfg.get('lock_leg_after_target_win', True)),
+            post_sl_cooldown_seconds=int(cfg.get('post_sl_cooldown_seconds', 20)),
+            entry_cutoff_time=str(request.form.get('entry_cutoff_time', cfg.get('entry_cutoff_time', '14:15')) or ''),
+            realistic_charges=bool(cfg.get('realistic_paper_charges', True)),
         )
         
         metrics = generate_performance_metrics(trades, lot_size=lot_size, initial_capital=capital)
@@ -286,9 +356,7 @@ def api_upload_csv():
         return jsonify(metrics)
         
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/upload-csv', e)
 
 @app.route('/api/playback/control', methods=['POST'])
 def api_playback_control():
@@ -335,7 +403,7 @@ def api_playback_control():
             
         return jsonify({'status': 'success', 'manager_status': playback_manager.status})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/playback/control', e)
 
 @app.route('/api/playback/stream')
 def api_playback_stream():
@@ -403,7 +471,7 @@ def api_live_control():
             
         return jsonify({'status': 'success', 'manager_status': live_manager.status})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/control', e)
 
 SECRET_MASK = "********"
 SECRET_CONFIG_KEYS = ('kite_api_secret', 'kite_password', 'kite_totp_secret')
@@ -491,10 +559,14 @@ def api_live_config():
                     live_manager.resting_limit_entries = bool(data['resting_limit_entries'])
                 if 'entry_cutoff_time' in data:
                     live_manager.entry_cutoff_time = config['entry_cutoff_time']
+                if 'runaway_block_pct' in data:
+                    live_manager.runaway_block_pct = float(data['runaway_block_pct']) / 100.0
+                if 'runaway_unlock_on_reversion' in data:
+                    live_manager.runaway_unlock_on_reversion = bool(data['runaway_unlock_on_reversion'])
             
             return jsonify({'status': 'success', 'config': _mask_config_secrets(config)})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/config', e)
 
 @app.route('/api/live/kite-status', methods=['GET'])
 def api_live_kite_status():
@@ -527,23 +599,48 @@ def api_live_totp():
             f.write(code.strip())
         return jsonify({'status': 'success', 'message': 'TOTP code submitted successfully.'})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/totp', e)
 
 @app.route('/api/live/margin-info', methods=['GET'])
 def api_live_margin_info():
     try:
         from live_feed import live_manager
-        return jsonify(live_manager.get_margin_metrics())
+        metrics = live_manager.get_margin_metrics()
+        if live_manager.status == "STOPPED":
+            hyd = _get_stopped_hydration(live_manager)
+            span_per_lot = 135000.0 * (hyd['lot_size'] / 65.0)
+            exp_per_lot = 35000.0 * (hyd['lot_size'] / 65.0)
+            unhedged_max = (span_per_lot + exp_per_lot) * 4
+            hedged_max = (span_per_lot * 2) + (exp_per_lot * 4)
+            metrics['mode'] = hyd['mode']
+            metrics['is_real_account'] = (hyd['mode'] == 'LIVE_REAL' and live_manager.kite is not None)
+            metrics['total_account_balance'] = hyd['account']['balance']
+            metrics['available_margin'] = hyd['account']['balance']
+            metrics['max_strategy_required_margin'] = round(hedged_max, 2)
+            metrics['hedging_benefit_amount'] = round(unhedged_max - hedged_max, 2)
+        return jsonify(metrics)
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/margin-info', e)
 
 @app.route('/api/live/trades', methods=['GET'])
 def api_live_trades():
     try:
         from live_feed import load_live_trades
-        return jsonify(load_live_trades())
+        trades = load_live_trades()
+        date_filter = (request.args.get('date') or '').strip()
+        if date_filter:
+            trades = [t for t in trades if str(t.get('date', '')) == date_filter]
+        limit_raw = request.args.get('limit')
+        if limit_raw is not None and str(limit_raw).strip() != '':
+            try:
+                limit_n = int(limit_raw)
+                if limit_n >= 0:
+                    trades = trades[-limit_n:] if limit_n > 0 else []
+            except ValueError:
+                return jsonify({'error': 'Invalid limit parameter.'}), 400
+        return jsonify(trades)
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/trades', e)
 
 @app.route('/api/live/inception-summary', methods=['GET'])
 def api_live_inception_summary():
@@ -554,7 +651,7 @@ def api_live_inception_summary():
             unrealized += live_manager.strategy_state.get(opt_type, {}).get('unrealized', 0.0)
         return jsonify(get_inception_summary(unrealized_pnl=unrealized))
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/inception-summary', e)
 
 @app.route('/api/live/panic-exit', methods=['POST'])
 def api_live_panic_exit():
@@ -563,7 +660,7 @@ def api_live_panic_exit():
         live_manager.panic_square_off("User Emergency Panic Button")
         return jsonify({'status': 'success', 'message': 'Emergency Panic Square-Off executed successfully.'})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _internal_error('/api/live/panic-exit', e)
 
 @app.route('/api/live/market-status', methods=['GET'])
 def api_live_market_status():
@@ -584,9 +681,19 @@ def api_live_market_status():
 def api_live_health():
     try:
         from live_feed import live_manager
-        return jsonify(live_manager.get_health_status())
+        health = live_manager.get_health_status()
+        if live_manager.status == "STOPPED":
+            hyd = _get_stopped_hydration(live_manager)
+            health['mode'] = hyd['mode']
+            if getattr(live_manager, 'feed_source', 'MOCK') == 'MOCK' and hyd['mode'] != 'MOCK':
+                health['feed_source'] = hyd['mode']
+            health['realized_charges'] = hyd['today']['charges']
+            health['realized_net_pnl'] = hyd['today']['net_realized_pnl']
+            if not health.get('nearest_expiry') and hyd['expiry_str']:
+                health['nearest_expiry'] = hyd['expiry_str']
+        return jsonify(health)
     except Exception as e:
-        return jsonify({'status': 'ERROR', 'error': str(e)}), 500
+        return jsonify({'status': 'ERROR', 'error': 'Internal server error checking health.'}), 500
 
 @app.route('/api/live/stream')
 def api_live_stream():
@@ -595,18 +702,42 @@ def api_live_stream():
     def event_stream():
         try:
             # Yield initial status packet with historical logs and Auto-Pilot settings
-            from live_feed import load_strategy_config, autopilot_scheduler
+            from live_feed import autopilot_scheduler
             from nse_holidays import get_market_day_status, is_market_hours_now
-            config = load_strategy_config()
             now_ist = datetime.datetime.now(pytz.timezone('Asia/Kolkata'))
+            hyd = _get_stopped_hydration(live_manager, now_ist=now_ist)
+            config = hyd['config']
             is_open, market_status_str = is_market_hours_now(now_ist)
             is_trading_day, day_reason = get_market_day_status(now_ist)
+
+            if live_manager.status == "STOPPED":
+                initial_mode = hyd['mode']
+                initial_feed_source = hyd['mode']
+                initial_account = hyd['account']
+            else:
+                initial_mode = live_manager.mode
+                initial_feed_source = getattr(live_manager, 'feed_source', 'MOCK')
+                unrealized = round(
+                    sum(float(live_manager.strategy_state.get(leg, {}).get('unrealized', 0.0) or 0.0) for leg in ('PE', 'CE')),
+                    2,
+                )
+                charges = round(float(getattr(live_manager, 'realized_charges', 0.0) or 0.0), 2)
+                net_realized = round(float(live_manager.realized_pnl or 0.0) - charges, 2)
+                initial_account = {
+                    'balance': round(float(live_manager.capital or 0.0) + net_realized + unrealized, 2),
+                    'realized_pnl': round(float(live_manager.realized_pnl or 0.0), 2),
+                    'charges': charges,
+                    'net_realized_pnl': net_realized,
+                    'unrealized_pnl': unrealized,
+                }
             
             initial_packet = {
                 'event': 'status',
                 'status': live_manager.status,
-                'mode': live_manager.mode,
-                'feed_source': getattr(live_manager, 'feed_source', 'MOCK'),
+                'mode': initial_mode,
+                'feed_source': initial_feed_source,
+                'expiry': hyd['expiry_str'],
+                'account': initial_account,
                 'market_status': market_status_str,
                 'market_reason': day_reason,
                 'is_trading_day': is_trading_day,
