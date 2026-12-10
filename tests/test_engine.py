@@ -164,5 +164,55 @@ class TestTradingEngine(unittest.TestCase):
         self.assertGreaterEqual(len(t_unlocked), len(t_locked))
         self.assertEqual(max((t['ReEntryNum'] for t in t_locked), default=0), 1)
 
+    def test_backtest_65x_charge_fix_min_day_high_and_breakeven_sl_exclusion(self):
+        """Verify engine charges scale by lots*lot_size, skip <min_day_high, and ignore shifted BE SLs."""
+        from storage import calculate_zerodha_option_charges
+        ist = pytz.timezone('Asia/Kolkata')
+        base_time = ist.localize(datetime.datetime(2026, 12, 10, 9, 15, 0))
+        bars = []
+        for m in range(376):
+            dt = base_time + datetime.timedelta(minutes=m)
+            spot = 22900.0 if m < 20 else 23300.0
+            bars.append({'Datetime': dt, 'Open': spot, 'High': spot + 2, 'Low': spot - 2, 'Close': spot, 'Volume': 100})
+        df = pd.DataFrame(bars)
+
+        trades = run_backtest(df, strategy_type='PE_SELL', lot_size=65, iv=0.20, min_day_high=90.0, entry_cutoff_time='')
+        self.assertGreater(len(trades), 0)
+        t0 = trades[0]
+        expected_chg = calculate_zerodha_option_charges(t0['EntryPrice'], t0['ExitPrice'], t0['Lots'] * 65, include_entry_brokerage=True)
+        self.assertAlmostEqual(t0['Charges'], expected_chg, places=2)
+        self.assertGreater(t0['Charges'], 60.0)  # Verify not undercounted as single-share charge
+
+        # Unreasonably high min_day_high blocks all entries cleanly
+        blocked = run_backtest(df, strategy_type='PE_SELL', lot_size=65, iv=0.20, min_day_high=5000.0, entry_cutoff_time='')
+        self.assertEqual(len(blocked), 0)
+
+        # Breakeven Stop Loss (Shifted) must not increment consec_sl toward 2-SL freeze
+        bars_be = []
+        for m in range(376):
+            dt = base_time + datetime.timedelta(minutes=m)
+            if m < 16:
+                spot = 22950.0  # strike = 23050, X ~ 267
+            elif m < 30:
+                spot = 22990.0  # rebound then dip across 0.9X -> enter #1
+            elif m < 45:
+                spot = 23160.0  # hits 0.7*X shift (SL -> 0.9*X = 240.05 BE!)
+            elif m < 60:
+                spot = 22940.0  # hits Shifted BE SL (GrossPnL >= 0 -> NOT a losing SL!)
+            elif m < 75:
+                spot = 22920.0  # rebound > 0.9X to arm entry #2
+            elif m < 90:
+                spot = 22990.0  # enter #2 (~0.9X = 240 without hitting 0.7X shift)
+            elif m < 105:
+                spot = 22780.0  # losing SL #1 (only 1 losing SL total after BE exit)
+            elif m < 120:
+                spot = 22770.0  # rebound > 0.9 * new X to arm entry #3
+            else:
+                spot = 23150.0  # enter #3 MUST be allowed (not 2-SL frozen)
+            bars_be.append({'Datetime': dt, 'Open': spot, 'High': spot + 2, 'Low': spot - 2, 'Close': spot, 'Volume': 100})
+        t_be = run_backtest(pd.DataFrame(bars_be), strategy_type='PE_SELL', lot_size=65, iv=0.20, runaway_block_pct=0.0, max_consec_sl=2, min_day_high=90.0, entry_cutoff_time='')
+        reentries = {t['ReEntryNum'] for t in t_be}
+        self.assertGreaterEqual(max(reentries, default=0), 3)
+
 if __name__ == '__main__':
     unittest.main()

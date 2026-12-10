@@ -55,6 +55,7 @@ class PlaybackManager:
         self.runaway_unlock_on_reversion = True
         self.post_sl_cooldown_seconds = 20
         self.entry_cutoff_time = '14:15'
+        self.min_day_high = 90.0
         self.realistic_paper_charges = True
         self.session_id = 0
 
@@ -79,7 +80,7 @@ class PlaybackManager:
               enable_2sl_trend_freeze=True, lock_leg_after_target_win=True,
               runaway_block_pct=50.0, runaway_unlock_on_reversion=True,
               post_sl_cooldown_seconds=20, entry_cutoff_time='14:15',
-              realistic_paper_charges=True):
+              realistic_paper_charges=True, min_day_high=90.0):
         with self.lock:
             if self.status != "STOPPED":
                 # Stop existing first
@@ -109,6 +110,7 @@ class PlaybackManager:
             self.runaway_unlock_on_reversion = bool(runaway_unlock_on_reversion)
             self.post_sl_cooldown_seconds = int(post_sl_cooldown_seconds)
             self.entry_cutoff_time = str(entry_cutoff_time or '').strip()
+            self.min_day_high = float(min_day_high or 0.0)
             self.realistic_paper_charges = bool(realistic_paper_charges)
             
             # Fetch data for the specified date
@@ -184,10 +186,14 @@ class PlaybackManager:
         except Exception:
             return datetime.time(14, 15)
 
-    def _record_exit_pnl(self, entry_price, exit_price, lots):
+    def _record_exit_pnl(self, state, entry_price, exit_price, lots):
         gross_pnl = (float(entry_price) - float(exit_price)) * lots * self.lot_size
+        include_entry = state.get('entry_brokerage_pending', True)
+        state['entry_brokerage_pending'] = False
         charges = (
-            calculate_zerodha_option_charges(float(entry_price), float(exit_price), lots, self.lot_size)
+            calculate_zerodha_option_charges(
+                float(entry_price), float(exit_price), lots * self.lot_size, include_entry_brokerage=include_entry
+            )
             if self.realistic_paper_charges else 0.0
         )
         self.realized_pnl += gross_pnl
@@ -207,6 +213,7 @@ class PlaybackManager:
                 'min_price': float('inf'), 'unrealized': 0.0, 'strike': strike,
                 'price': 0.0, 'runaway_blocked': False, 'consecutive_sl': 0,
                 'sl_frozen': False, 'won_today': False, 'cooldown_until': None,
+                'above_entry_threshold': None, 'entry_brokerage_pending': True,
             }
 
         self.strategy_state = {'PE': _leg_template(pe_strike), 'CE': _leg_template(ce_strike)}
@@ -253,19 +260,22 @@ class PlaybackManager:
             if self.runaway_block_pct > 0 and state['open_premium'] > 0:
                 if not state['runaway_blocked'] and o_high >= state['open_premium'] * (1.0 + self.runaway_block_pct):
                     state['runaway_blocked'] = True
+                    state['above_entry_threshold'] = False
                     log_messages.append(f"[{dt.strftime('%H:%M')}] {opt_type} Runaway Block (+{int(self.runaway_block_pct*100)}%) activated")
                 elif state['runaway_blocked'] and self.runaway_unlock_on_reversion and o_low <= state['open_premium']:
                     state['runaway_blocked'] = False
+                    state['above_entry_threshold'] = False
                     log_messages.append(f"[{dt.strftime('%H:%M')}] {opt_type} Runaway Block unlocked on reversion")
 
             if t_time >= datetime.time(15, 15):
                 if state['position'] is not None:
                     exit_price = round_to_tick(o_close)
                     lots = 2 if state['position'] == 'SHORT_2_LOTS' else 1
-                    pnl, _ = self._record_exit_pnl(state['entry_price'], exit_price, lots)
+                    pnl, _ = self._record_exit_pnl(state, state['entry_price'], exit_price, lots)
                     log_messages.append(f"[{dt.strftime('%H:%M')}] [SQUARE-OFF] {opt_type} Sell {lots} Lot(s) Closed at {exit_price:.2f} (PnL: +₹{pnl:.2f})")
                     state['position'] = None
                     state['unrealized'] = 0.0
+                    state['above_entry_threshold'] = None
                 state['price'] = o_close
                 continue
 
@@ -275,18 +285,30 @@ class PlaybackManager:
                     log_messages.append(f"[{dt.strftime('%H:%M')}] {opt_type} Day High X updated to {state['day_high']:.2f}")
 
                 target_entry = round_to_tick(state['day_high'] * (1.0 - self.entry_discount))
+                if state.get('above_entry_threshold') is None:
+                    grace_lo = state['day_high'] * (1.0 - (self.entry_discount + 0.05))
+                    if state['entry_count'] == 0 and grace_lo <= o_open <= target_entry:
+                        state['above_entry_threshold'] = True
+                    else:
+                        state['above_entry_threshold'] = (o_open > target_entry)
+                if o_high > target_entry:
+                    state['above_entry_threshold'] = True
+
                 in_cooldown = state['cooldown_until'] is not None and dt < state['cooldown_until']
                 past_cutoff = cutoff_t is not None and t_time >= cutoff_t
-                leg_locked = (self.lock_leg_after_target_win and state['won_today']) or state['sl_frozen'] or state['runaway_blocked']
+                below_floor = bool(self.min_day_high > 0 and state['day_high'] < self.min_day_high)
+                leg_locked = (self.lock_leg_after_target_win and state['won_today']) or state['sl_frozen'] or state['runaway_blocked'] or below_floor
 
                 if not leg_locked and not in_cooldown and not past_cutoff and state['entry_count'] < self.max_reentries:
-                    if o_low <= target_entry and target_entry > 0:
+                    if state.get('above_entry_threshold', False) and o_low <= target_entry and target_entry > 0:
                         state['position'] = 'SHORT_2_LOTS'
                         state['entry_price'] = target_entry
                         state['entry_count'] += 1
                         state['current_sl'] = round_to_tick(state['day_high'])
                         state['target'] = round_to_tick(state['day_high'] * (1.0 - self.lot_1_target_pct))
                         state['min_price'] = o_low
+                        state['above_entry_threshold'] = None
+                        state['entry_brokerage_pending'] = True
                         log_messages.append(f"[{dt.strftime('%H:%M')}] [ENTRY #{state['entry_count']}] Shorted 2 Lots of {opt_type} {strike} at {target_entry:.2f} (SL: {state['current_sl']:.2f} | Tgt: {state['target']:.2f})")
 
             elif state['position'] == 'SHORT_2_LOTS':
@@ -296,19 +318,21 @@ class PlaybackManager:
                 state['unrealized'] = (state['entry_price'] - o_close) * 2 * self.lot_size
 
                 if o_high >= state['current_sl']:
-                    pnl, _ = self._record_exit_pnl(state['entry_price'], state['current_sl'], 2)
+                    pnl, sl_chg = self._record_exit_pnl(state, state['entry_price'], state['current_sl'], 2)
                     state['position'] = None
                     state['unrealized'] = 0.0
-                    state['consecutive_sl'] += 1
+                    state['above_entry_threshold'] = None
                     state['cooldown_until'] = dt + datetime.timedelta(seconds=self.post_sl_cooldown_seconds)
-                    if self.enable_2sl_trend_freeze and state['consecutive_sl'] >= 2:
-                        state['sl_frozen'] = True
-                        log_messages.append(f"[{dt.strftime('%H:%M')}] [2-SL FREEZE] {opt_type} frozen after 2 consecutive SLs")
+                    if pnl < 0:
+                        state['consecutive_sl'] += 1
+                        if self.enable_2sl_trend_freeze and state['consecutive_sl'] >= 2:
+                            state['sl_frozen'] = True
+                            log_messages.append(f"[{dt.strftime('%H:%M')}] [2-SL FREEZE] {opt_type} frozen after 2 consecutive SLs")
                     log_messages.append(f"[{dt.strftime('%H:%M')}] [STOP LOSS] {opt_type} SL hit at {state['current_sl']:.2f} (PnL: ₹{pnl:.2f})")
                     state['day_high'] = max(state['day_high'], o_high)
 
                 elif o_low <= state['target']:
-                    pnl, _ = self._record_exit_pnl(state['entry_price'], state['target'], 1)
+                    pnl, _ = self._record_exit_pnl(state, state['entry_price'], state['target'], 1)
                     state['position'] = 'SHORT_1_LOT'
                     state['consecutive_sl'] = 0
                     state['won_today'] = True
@@ -322,9 +346,10 @@ class PlaybackManager:
                 state['unrealized'] = (state['entry_price'] - o_close) * self.lot_size
 
                 if o_high >= state['current_sl']:
-                    pnl, _ = self._record_exit_pnl(state['entry_price'], state['current_sl'], 1)
+                    pnl, _ = self._record_exit_pnl(state, state['entry_price'], state['current_sl'], 1)
                     state['position'] = None
                     state['unrealized'] = 0.0
+                    state['above_entry_threshold'] = None
                     state['cooldown_until'] = dt + datetime.timedelta(seconds=self.post_sl_cooldown_seconds)
                     log_messages.append(f"[{dt.strftime('%H:%M')}] [TRAILING SL] {opt_type} Trailing SL hit at {state['current_sl']:.2f} (PnL: ₹{pnl:.2f})")
                     state['day_high'] = max(state['day_high'], o_high)

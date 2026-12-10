@@ -69,20 +69,33 @@ class TestPlaybackParity(unittest.TestCase):
             pm._process_playback_bar(bar, cutoff)
         self.assertEqual(pm.strategy_state['PE']['entry_count'], 1)
         self.assertTrue(pm.strategy_state['PE']['won_today'])
-        self.assertGreater(pm.realized_charges, 0.0)
+        # Exact 65x charge scaling: Target (Lot 1, 65 qty) + 15:15 square-off (65 qty) > ₹100 combined
+        self.assertGreater(pm.realized_charges, 100.0)
 
-        # Test 2-SL Trend Freeze halts after 2 consecutive initial SLs (isolate from runaway threshold)
+        # min_day_high floor skips entries cleanly when threshold exceeds option Day High
+        pm_floor = PlaybackManager()
+        pm_floor.strategy_type = 'PE_SELL'
+        pm_floor.iv = 0.20
+        pm_floor.min_day_high = 5000.0
+        pm_floor._init_strategy_state(df)
+        for _, bar in df.iterrows():
+            pm_floor._process_playback_bar(bar, cutoff)
+        self.assertEqual(pm_floor.strategy_state['PE']['entry_count'], 0)
+
+        # Test 2-SL Trend Freeze halts after 2 consecutive losing SLs (isolate BS option whipsaws cleanly)
         def whipsaw_twice(m):
             if m < 16:
-                return 22900.0  # 09:30 close sets pe_strike=23000 & day_high
+                return 22900.0  # 09:30 close sets pe_strike=23000 & X ~ 261
             if m < 30:
-                return 23040.0  # small dip enters SHORT_2_LOTS (entry #1) without hitting 40% target
+                return 22950.0  # enters #1 inside initial grace band without hitting 0.7X
             if m < 45:
-                return 22850.0  # spikes UP past X to trigger SL #1 & raises day_high
-            if m < 60:
-                return 23020.0  # re-enters SHORT_2_LOTS (entry #2)
-            if m < 80:
-                return 22750.0  # triggers SL #2 -> sets sl_frozen=True
+                return 22830.0  # spikes UP past X -> losing SL #1 (new X ~ 300)
+            if m < 55:
+                return 22815.0  # rebound > 0.9X=270 to arm above_entry_threshold=True
+            if m < 70:
+                return 22890.0  # dip <= 0.9X=270 enters #2 without hitting 0.7X
+            if m < 85:
+                return 22740.0  # losing SL #2 -> sets sl_frozen=True
             return 23300.0      # third dip must stay frozen
 
         pm2 = PlaybackManager()

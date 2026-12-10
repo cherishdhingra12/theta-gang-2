@@ -126,6 +126,7 @@ def load_strategy_config():
         "daily_loss_limit_pct": 6.0,
         "resting_limit_entries": True,
         "entry_cutoff_time": "14:15",
+        "min_day_high": 90.0,
     }
     raw_disk = {}
     if os.path.exists(CONFIG_PATH):
@@ -345,10 +346,15 @@ class LiveManager(KiteBrokerMixin):
         self.daily_loss_limit_pct = 0.06
         self.resting_limit_entries = True
         self.entry_cutoff_time = "14:15"
+        self.min_day_high = 90.0
         self.last_peak_reconcile_time = 0.0
         self.last_sl_sync_time = 0.0
         self._instruments_lock = threading.Lock()
         self._sync_in_progress = False
+        self._session_telemetry = {
+            "entry_slip_pts": [], "sl_slip_pts": [], "target_slip_pts": [],
+            "ws_disconnects": 0, "watchdog_heals": 0, "sl_heals": 0,
+        }
 
         self.spot_price = 0.0
         self.simulated_dt = None
@@ -358,6 +364,7 @@ class LiveManager(KiteBrokerMixin):
         self.logs = []
 
         self.kite = None
+        self.feed_source = "MOCK"
         self.disruption_counter = 0
         self.feed_disrupted = False
         self.cached_expiry = None
@@ -629,11 +636,24 @@ class LiveManager(KiteBrokerMixin):
         state.pop('remaining_qty_override', None)
         state['last_sl_exit_time'] = current_time
 
+        if self.mode in ("LIVE", "LIVE_REAL") and state.get('current_sl', 0.0) > 0:
+            self._record_slippage_sample("sl_slip_pts", float(exit_fill_price) - float(state['current_sl']))
+
         self.add_log(f"[{reason.upper()}] {opt_type} SL hit at {exit_fill_price:.2f} (PnL: ₹{pnl:.2f})")
         send_telegram_alert(f"🛑 <b>{reason.upper()} HIT</b>\n{opt_type} {strike} Closed @ ₹{exit_fill_price:.2f}\nPnL: ₹{pnl:.2f}")
         self._record_sl_outcome(state, opt_type, pnl, current_time)
         self.persist_state()
         return pnl
+
+    def _record_slippage_sample(self, bucket, delta_pts):
+        tel = getattr(self, '_session_telemetry', None)
+        if not isinstance(tel, dict):
+            return
+        lst = tel.get(bucket)
+        if isinstance(lst, list):
+            lst.append(round(float(delta_pts), 2))
+            if len(lst) > 100:
+                del lst[:-100]
 
     def _activate_filled_entry(self, opt_type, strike, state, entry_fill_price, entry_lots, current_time):
         """Commit an entry fill into state, arm exchange SL-L protection, and persist immediately."""
@@ -647,6 +667,10 @@ class LiveManager(KiteBrokerMixin):
             state['entry_order_price'] = 0.0
             self.persist_state()
             return
+
+        expected_entry = round_to_tick(state['day_high'] * (1.0 - self.entry_discount)) if state.get('day_high', 0.0) > 0 else entry_px
+        if self.mode in ("LIVE", "LIVE_REAL") and expected_entry > 0:
+            self._record_slippage_sample("entry_slip_pts", entry_px - expected_entry)
 
         state['position'] = 'SHORT_1_LOT' if entry_lots == 1 else 'SHORT_2_LOTS'
         state['entry_price'] = entry_px
@@ -756,6 +780,8 @@ class LiveManager(KiteBrokerMixin):
         sl_id = st.get('sl_order_id')
         if not sl_id:
             if self._arm_exchange_sl(opt_type, strike, expected_qty, st.get('current_sl', 0.0), current_time, st):
+                if isinstance(getattr(self, '_session_telemetry', None), dict):
+                    self._session_telemetry['sl_heals'] = self._session_telemetry.get('sl_heals', 0) + 1
                 record_runtime_anomaly("SL_SELF_HEALED", {"source": source_tag, "leg": opt_type, "strike": strike, "qty": expected_qty})
                 self.persist_state()
             return
@@ -936,6 +962,8 @@ class LiveManager(KiteBrokerMixin):
     def autonomous_heal_strike(self, opt_type, strike, current_time):
         """Recover Day High X / LTP / WebSocket token when post-09:30 invariant fails."""
         self.add_log(f"⚡ [Self-Healing] Initiating autonomous recovery for {opt_type} {strike}...")
+        if isinstance(getattr(self, '_session_telemetry', None), dict):
+            self._session_telemetry['watchdog_heals'] = self._session_telemetry.get('watchdog_heals', 0) + 1
         state = self.strategy_state.get(opt_type, {})
         attempts = self.consecutive_heal_attempts.get(opt_type, 0) + 1
         self.consecutive_heal_attempts[opt_type] = attempts
@@ -1230,6 +1258,11 @@ class LiveManager(KiteBrokerMixin):
             self.daily_loss_limit_pct = float(config.get('daily_loss_limit_pct', 6.0)) / 100.0
             self.resting_limit_entries = bool(config.get('resting_limit_entries', True))
             self.entry_cutoff_time = str(config.get('entry_cutoff_time', '14:15') or '').strip()
+            self.min_day_high = float(config.get('min_day_high', 90.0) or 0.0)
+            self._session_telemetry = {
+                "entry_slip_pts": [], "sl_slip_pts": [], "target_slip_pts": [],
+                "ws_disconnects": 0, "watchdog_heals": 0, "sl_heals": 0,
+            }
             self.last_peak_reconcile_time = 0.0
             self.last_sl_sync_time = 0.0
             self._strikes_selected_utc = None
@@ -1591,6 +1624,18 @@ class LiveManager(KiteBrokerMixin):
                                 self.add_log(f"[Sync] Reconstructed open {opt_type} position: None (Closed via {reason})")
                             unique_entries = len({t.get('entry_time') for t in opt_trades if t.get('entry_time')})
                             state['entry_count'] = max(state.get('entry_count', 0), unique_entries)
+                            replayed_consec_sl = 0
+                            for tr in opt_trades:
+                                tr_reason = tr.get('reason', '')
+                                tr_net = float(tr.get('net_pnl', float(tr.get('pnl', 0.0)) - float(tr.get('charges', 0.0))))
+                                if 'Target' in tr_reason:
+                                    replayed_consec_sl = 0
+                                elif 'Stop Loss' in tr_reason and tr_net < 0:
+                                    replayed_consec_sl += 1
+                            if state.get('consec_sl', 0) < replayed_consec_sl:
+                                state['consec_sl'] = replayed_consec_sl
+                            if getattr(self, 'enable_2sl_trend_freeze', True) and state.get('consec_sl', 0) >= 2:
+                                state['trend_frozen'] = True
 
                 if self.mode == "LIVE_REAL" and self.kite:
                     try:
@@ -1798,6 +1843,15 @@ class LiveManager(KiteBrokerMixin):
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
                 return
 
+            min_day_h = float(getattr(self, 'min_day_high', 0.0) or 0.0)
+            if min_day_h > 0 and state.get('day_high', 0.0) > 0 and state['day_high'] < min_day_h:
+                if state.get('entry_order_id'):
+                    self._cancel_resting_entry(opt_type, strike, state, current_time)
+                if not state.get('_min_high_warned'):
+                    state['_min_high_warned'] = True
+                    self.add_log(f"🛡️ [MIN PREMIUM FLOOR] {opt_type} {strike} Day High ₹{state['day_high']:.2f} < ₹{min_day_h:.0f}. Entries skipped.")
+                return
+
             if self._evaluate_runaway_shield(opt_type, strike, state, o_price, current_time):
                 if state.get('entry_order_id'):
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
@@ -1926,7 +1980,8 @@ class LiveManager(KiteBrokerMixin):
             new_sl = round_to_tick(raw_new_sl) if self.mode in ("LIVE", "LIVE_REAL") else raw_new_sl
 
             sl_qty_2 = int(state.get('remaining_qty_override') or (2 * self.lot_size))
-            if new_sl != old_sl:
+            target_triggered_now = bool(state.get('target', 0.0) > 0 and o_price <= state['target'] and o_price < new_sl)
+            if new_sl != old_sl and not target_triggered_now:
                 state['current_sl'] = new_sl
                 if not self._sync_exchange_sl_order(opt_type, strike, sl_qty_2, new_sl, current_time, state):
                     return
@@ -1943,10 +1998,15 @@ class LiveManager(KiteBrokerMixin):
                 exit_fill_price = round_to_tick(raw_ask) if (self.mode == "LIVE" and raw_ask > 0) else (round_to_tick(state['target']) if self.mode in ("LIVE", "LIVE_REAL") else state['target'])
                 if self.mode == "LIVE_REAL" and self.kite:
                     symbol = self.get_option_symbol(strike, opt_type, current_time)
+                    reduced_sl_qty = max(0, sl_qty_2 - self.lot_size)
+                    if reduced_sl_qty > 0 and not self._sync_exchange_sl_order(opt_type, strike, reduced_sl_qty, state['current_sl'], current_time, state):
+                        return
                     filled_l1, avg_l1 = self._execute_market_buy_with_sweep(symbol, 1 * self.lot_size, exit_fill_price)
                     if filled_l1 == 0:
-                        self.add_log(f"🔴 [TARGET EXIT FAILED] {opt_type} {strike} Lot 1 BUY filled 0 qty. Keeping SHORT_2_LOTS.")
+                        self.add_log(f"🔴 [TARGET EXIT FAILED] {opt_type} {strike} Lot 1 BUY filled 0 qty. Re-syncing SL-L to {sl_qty_2} qty.")
                         record_runtime_anomaly("TARGET_EXIT_FAILED", {"leg": opt_type, "strike": strike})
+                        self._sync_exchange_sl_order(opt_type, strike, sl_qty_2, state['current_sl'], current_time, state)
+                        self.persist_state()
                         return
                     if avg_l1 > 0:
                         exit_fill_price = avg_l1
@@ -1960,6 +2020,9 @@ class LiveManager(KiteBrokerMixin):
                         self._sync_exchange_sl_order(opt_type, strike, rem_qty, state['current_sl'], current_time, state)
                         self.persist_state()
                         return
+
+                if self.mode in ("LIVE", "LIVE_REAL") and state.get('target', 0.0) > 0:
+                    self._record_slippage_sample("target_slip_pts", float(exit_fill_price) - float(state['target']))
 
                 pnl, _, _ = self._record_trade_slice(
                     opt_type, strike, 1, state['entry_price'], exit_fill_price,
@@ -2141,6 +2204,8 @@ class LiveManager(KiteBrokerMixin):
                         return
                     self.add_log(f"Zerodha WebSocket disconnected: {code} - {reason}")
                     self.websocket_active = False
+                    if isinstance(getattr(self, '_session_telemetry', None), dict):
+                        self._session_telemetry['ws_disconnects'] = self._session_telemetry.get('ws_disconnects', 0) + 1
 
             def on_reconnect(sock, attempts_count):
                 if _is_stale(sock):
@@ -2472,12 +2537,15 @@ class LiveManager(KiteBrokerMixin):
                 broker_margins = self.get_live_broker_margins()
                 live_cap = self.capital
                 broker_utilised = 0.0
+                has_live_broker_eq = False
                 if self.mode == "LIVE_REAL" and broker_margins:
                     free_cash = broker_margins.get("available", 0.0)
                     broker_utilised = broker_margins.get("utilised", 0.0)
                     if free_cash > 0.0 or broker_utilised > 0.0:
                         live_cap = free_cash + broker_utilised
+                        has_live_broker_eq = True
 
+                account_balance = round(live_cap, 2) if has_live_broker_eq else round(self.capital + display_realized + total_unrealized, 2)
                 margin_required, margin_safe = self.calculate_margins(current_time)
                 tick_packet = {
                     "event": "tick",
@@ -2487,7 +2555,7 @@ class LiveManager(KiteBrokerMixin):
                     "market_status": "OPEN" if is_market_open else "CLOSED",
                     "mode": self.mode,
                     "account": {
-                        "balance": round(live_cap + display_realized + total_unrealized, 2),
+                        "balance": account_balance,
                         "realized_pnl": round(self.realized_pnl, 2),
                         "charges": round(getattr(self, 'realized_charges', 0.0), 2),
                         "net_realized_pnl": round(net_realized, 2),
@@ -2589,6 +2657,21 @@ class LiveManager(KiteBrokerMixin):
                     self.add_log(f"⚠️ [EOD BROKER CHECK FAILED] {be}")
                     record_runtime_anomaly("EOD_BROKER_CHECK_FAILED", {"error": str(be)})
 
+            tel = getattr(self, '_session_telemetry', None) or {}
+            e_sl = tel.get("entry_slip_pts") or []
+            s_sl = tel.get("sl_slip_pts") or []
+            t_sl = tel.get("target_slip_pts") or []
+            ws_disc = int(tel.get("ws_disconnects", 0) or 0)
+            wd_heals = int(tel.get("watchdog_heals", 0) or 0)
+            sl_h = int(tel.get("sl_heals", 0) or 0)
+            health_score = max(0, 100 - (5 * ws_disc) - (10 * wd_heals) - (15 * sl_h))
+            slippage_stats = {
+                "avg_entry_slip_pts": round(sum(e_sl) / len(e_sl), 2) if e_sl else 0.0,
+                "avg_sl_slip_pts": round(sum(s_sl) / len(s_sl), 2) if s_sl else 0.0,
+                "avg_target_slip_pts": round(sum(t_sl) / len(t_sl), 2) if t_sl else 0.0,
+                "samples": len(e_sl) + len(s_sl) + len(t_sl),
+            }
+
             kb = load_symbol_knowledge()
             hist = kb.setdefault("daily_telemetry", [])
             hist = [h for h in hist if h.get("date") != today_str]
@@ -2597,6 +2680,8 @@ class LiveManager(KiteBrokerMixin):
                 "gross_pnl": round(g_day, 2), "charges": round(c_day, 2), "net_pnl": round(n_day, 2),
                 "ce_net": round(ce_day, 2), "pe_net": round(pe_day, 2),
                 "rolling10_ce_net": round(r_ce, 2), "rolling10_pe_net": round(r_pe, 2),
+                "health_score": health_score,
+                "slippage_stats": slippage_stats,
             }
             if self.mode == "LIVE_REAL":
                 entry_rec["broker_verified"] = broker_verified
@@ -2617,11 +2702,11 @@ class LiveManager(KiteBrokerMixin):
 
             msg = (f"📊 [EOD SELF-AUDIT {today_str}] {len(today_tr)} slices | Gross ₹{g_day:+.2f} | "
                    f"Charges ₹{c_day:.2f} | Net ₹{n_day:+.2f} (CE ₹{ce_day:+.2f} / PE ₹{pe_day:+.2f}) | "
-                   f"10D Rolling CE ₹{r_ce:+.2f} / PE ₹{r_pe:+.2f}")
+                   f"10D Rolling CE ₹{r_ce:+.2f} / PE ₹{r_pe:+.2f} | Health {health_score}/100")
             self.add_log(msg)
             send_telegram_alert(
                 f"📊 <b>EOD SELF-AUDIT ({today_str})</b>\n"
-                f"Mode: {self.mode} | Slices: {len(today_tr)}\n"
+                f"Mode: {self.mode} | Slices: {len(today_tr)} | Health: {health_score}/100\n"
                 f"Gross: ₹{g_day:+.2f} | Charges: ₹{c_day:.2f} | <b>Net: ₹{n_day:+.2f}</b>\n"
                 f"10-Day Rolling Net: CE ₹{r_ce:+.2f} | PE ₹{r_pe:+.2f}"
             )

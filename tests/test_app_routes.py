@@ -91,6 +91,7 @@ class TestAppRoutes(unittest.TestCase):
                     'runaway_block_pct': 35.0,
                     'runaway_unlock_on_reversion': False,
                     'entry_cutoff_time': '14:05',
+                    'min_day_high': 115.0,
                 },
                 headers={'Origin': 'http://localhost'},
             )
@@ -98,6 +99,7 @@ class TestAppRoutes(unittest.TestCase):
             self.assertAlmostEqual(live_feed.live_manager.runaway_block_pct, 0.35, places=4)
             self.assertFalse(live_feed.live_manager.runaway_unlock_on_reversion)
             self.assertEqual(live_feed.live_manager.entry_cutoff_time, '14:05')
+            self.assertAlmostEqual(live_feed.live_manager.min_day_high, 115.0, places=2)
 
     def test_after_hours_stopped_hydration_across_health_margin_and_stream(self):
         today_str = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%Y-%m-%d')
@@ -187,7 +189,16 @@ class TestAppRoutes(unittest.TestCase):
             self.assertEqual(bt_res.status_code, 200)
             metrics = bt_res.get_json()
             self.assertGreater(metrics['total_trades'], 0)
-            self.assertIn('Charges', metrics['trade_log'][0])
+            self.assertGreater(metrics['trade_log'][0]['Charges'], 60.0)
+
+            with patch.object(app_module, 'download_nifty_spot_data', return_value=df):
+                bt_floor = self.client.post(
+                    '/api/backtest',
+                    json={'symbol': '^NSEI', 'period': '1mo', 'strategy_type': 'PE_SELL', 'iv': 20, 'min_day_high': 5000},
+                    headers=self.auth_hdr,
+                )
+            self.assertEqual(bt_floor.status_code, 200)
+            self.assertEqual(bt_floor.get_json()['total_trades'], 0)
 
 
 if __name__ == '__main__':

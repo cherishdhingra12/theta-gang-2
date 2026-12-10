@@ -237,15 +237,17 @@ def get_trailed_sl(min_price, X):
     else:
         return X  # Initial SL is the day high X
 
-def _make_trade_record(date, opt_type, strike, entry_time, entry_price, dt, exit_price, lots, lot_size, reason, day_high, entry_count, slippage_pts=0.0, brokerage_per_order=0.0, realistic_charges=True):
+def _make_trade_record(date, opt_type, strike, entry_time, entry_price, dt, exit_price, lots, lot_size, reason, day_high, entry_count, slippage_pts=0.0, brokerage_per_order=0.0, realistic_charges=True, include_entry_brokerage=True):
     """Build one serialized backtest trade slice with optional slippage and Zerodha statutory charges."""
     exit_eff = float(exit_price) + float(slippage_pts or 0.0)
     pnl_points = (float(entry_price) - exit_eff) * lots
     gross_pnl = pnl_points * lot_size
     if realistic_charges:
-        charges = calculate_zerodha_option_charges(float(entry_price), exit_eff, lots, lot_size)
+        charges = calculate_zerodha_option_charges(
+            float(entry_price), exit_eff, lots * lot_size, include_entry_brokerage=include_entry_brokerage
+        )
     elif brokerage_per_order and brokerage_per_order > 0:
-        charges = float(brokerage_per_order) * 2.0
+        charges = float(brokerage_per_order) * (2.0 if include_entry_brokerage else 1.0)
     else:
         charges = 0.0
     net_pnl = gross_pnl - charges
@@ -273,7 +275,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                  lot_size=65, iv=0.15, r=0.07, slippage_pts=0.0, brokerage_per_order=0.0,
                  runaway_block_pct=0.50, runaway_unlock=True, max_consec_sl=2,
                  lock_leg_after_target_win=True, post_sl_cooldown_seconds=20,
-                 entry_cutoff_time='14:15', realistic_charges=True):
+                 entry_cutoff_time='14:15', realistic_charges=True, min_day_high=90.0):
     """
     Runs the intraday options selling strategy backtest with live Phase B parity.
     df: 1-minute OHLCV spot dataframe.
@@ -368,6 +370,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
             recent_sl_times = []
             cooldown_until = None
             last_sl_exit_time = None
+            entry_brokerage_pending = True
             
             # Trading stats for this contract today
             entry_price = 0.0
@@ -407,15 +410,17 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                             lot2_exit_time = dt
                             trades.append(_make_trade_record(
                                 date, opt_type, strike, entry_time, entry_price, dt, exit_price, 2, lot_size,
-                                'Square-off (15:15)', day_high, entry_count, slippage_pts, brokerage_per_order, realistic_charges,
+                                'Square-off (15:15)', day_high, entry_count, slippage_pts, brokerage_per_order, realistic_charges, entry_brokerage_pending,
                             ))
+                            entry_brokerage_pending = False
                         elif position == 'SHORT_1_LOT':
                             lot2_exit_price = exit_price
                             lot2_exit_time = dt
                             trades.append(_make_trade_record(
                                 date, opt_type, strike, entry_time, entry_price, dt, exit_price, 1, lot_size,
-                                'Square-off (15:15)', day_high, entry_count, slippage_pts, brokerage_per_order, realistic_charges,
+                                'Square-off (15:15)', day_high, entry_count, slippage_pts, brokerage_per_order, realistic_charges, entry_brokerage_pending,
                             ))
+                            entry_brokerage_pending = False
                         position = None
                     break # No more trading today
                 
@@ -441,12 +446,17 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         day_high = o_high
                         # Entry price updates dynamically as Day High changes
 
-                    # Runaway Premium Shield & Reversion Unlock
+                    if min_day_high and min_day_high > 0 and day_high < min_day_high:
+                        continue
+
+                    # Runaway Premium Shield & Reversion Unlock (reset stale entry latch on transition)
                     if runaway_block_pct > 0 and open_premium > 0:
                         if not runaway_blocked and o_high >= open_premium * (1.0 + runaway_block_pct):
                             runaway_blocked = True
+                            above_entry_threshold = False
                         elif runaway_blocked and runaway_unlock and o_low <= open_premium:
                             runaway_blocked = False
+                            above_entry_threshold = False
                     if runaway_blocked:
                         continue
                     
@@ -479,6 +489,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                             lot1_exit_time = None
                             lot2_exit_time = None
                             above_entry_threshold = None
+                            entry_brokerage_pending = True
                 
                 elif position == 'SHORT_2_LOTS':
                     # Update lowest price since entry
@@ -501,25 +512,28 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         lot2_exit_price = exit_price
                         lot1_exit_time = dt
                         lot2_exit_time = dt
-                        trades.append(_make_trade_record(
+                        sl_rec = _make_trade_record(
                             date, opt_type, strike, entry_time, entry_price, dt, exit_price, 2, lot_size,
                             'Stop Loss (Shifted)' if current_sl < day_high else 'Stop Loss (Initial)', day_high, entry_count,
-                            slippage_pts, brokerage_per_order, realistic_charges,
-                        ))
+                            slippage_pts, brokerage_per_order, realistic_charges, entry_brokerage_pending,
+                        )
+                        entry_brokerage_pending = False
+                        trades.append(sl_rec)
                         
                         # Set up for re-entry: current day high updates
                         day_high = max(day_high, o_high)
                         position = None
                         above_entry_threshold = None
                         last_sl_exit_time = dt
-                        consec_sl += 1
-                        if max_consec_sl > 0 and consec_sl >= max_consec_sl:
-                            trend_frozen = True
-                        recent_sl_times = [t for t in recent_sl_times if (dt - t).total_seconds() <= 90 * 60]
-                        recent_sl_times.append(dt)
-                        if len(recent_sl_times) >= 3:
-                            cooldown_until = dt + datetime.timedelta(minutes=45)
-                            recent_sl_times = []
+                        if sl_rec['GrossPnL'] < 0:
+                            consec_sl += 1
+                            if max_consec_sl > 0 and consec_sl >= max_consec_sl:
+                                trend_frozen = True
+                            recent_sl_times = [t for t in recent_sl_times if (dt - t).total_seconds() <= 90 * 60]
+                            recent_sl_times.append(dt)
+                            if len(recent_sl_times) >= 3:
+                                cooldown_until = dt + datetime.timedelta(minutes=45)
+                                recent_sl_times = []
                         
                     elif o_high >= current_sl:
                         # Stop Loss Hit
@@ -528,25 +542,28 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         lot2_exit_price = exit_price
                         lot1_exit_time = dt
                         lot2_exit_time = dt
-                        trades.append(_make_trade_record(
+                        sl_rec = _make_trade_record(
                             date, opt_type, strike, entry_time, entry_price, dt, exit_price, 2, lot_size,
                             'Stop Loss (Shifted)' if current_sl < day_high else 'Stop Loss (Initial)', day_high, entry_count,
-                            slippage_pts, brokerage_per_order, realistic_charges,
-                        ))
+                            slippage_pts, brokerage_per_order, realistic_charges, entry_brokerage_pending,
+                        )
+                        entry_brokerage_pending = False
+                        trades.append(sl_rec)
                         
                         # Set up for re-entry
                         day_high = max(day_high, o_high)
                         position = None
                         above_entry_threshold = None
                         last_sl_exit_time = dt
-                        consec_sl += 1
-                        if max_consec_sl > 0 and consec_sl >= max_consec_sl:
-                            trend_frozen = True
-                        recent_sl_times = [t for t in recent_sl_times if (dt - t).total_seconds() <= 90 * 60]
-                        recent_sl_times.append(dt)
-                        if len(recent_sl_times) >= 3:
-                            cooldown_until = dt + datetime.timedelta(minutes=45)
-                            recent_sl_times = []
+                        if sl_rec['GrossPnL'] < 0:
+                            consec_sl += 1
+                            if max_consec_sl > 0 and consec_sl >= max_consec_sl:
+                                trend_frozen = True
+                            recent_sl_times = [t for t in recent_sl_times if (dt - t).total_seconds() <= 90 * 60]
+                            recent_sl_times.append(dt)
+                            if len(recent_sl_times) >= 3:
+                                cooldown_until = dt + datetime.timedelta(minutes=45)
+                                recent_sl_times = []
                         
                     elif o_low <= lot1_target:
                         # Lot 1 Target Hit!
@@ -555,8 +572,9 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         trades.append(_make_trade_record(
                             date, opt_type, strike, entry_time, entry_price, dt, lot1_target, 1, lot_size,
                             'Target (Lot 1)', day_high, entry_count,
-                            slippage_pts, brokerage_per_order, realistic_charges,
+                            slippage_pts, brokerage_per_order, realistic_charges, entry_brokerage_pending,
                         ))
+                        entry_brokerage_pending = False
                         
                         # Reset consecutive losses on profit target hit
                         consec_sl = 0
@@ -583,8 +601,9 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         trades.append(_make_trade_record(
                             date, opt_type, strike, entry_time, entry_price, dt, exit_price, 1, lot_size,
                             'Trailing Stop Loss', day_high, entry_count,
-                            slippage_pts, brokerage_per_order, realistic_charges,
+                            slippage_pts, brokerage_per_order, realistic_charges, entry_brokerage_pending,
                         ))
+                        entry_brokerage_pending = False
                         
                         # Set up for re-entry
                         day_high = max(day_high, o_high)

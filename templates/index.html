@@ -11,7 +11,7 @@
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Main Stylesheet -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=13.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=14.0">
     <!-- Chart.js CDN -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -153,6 +153,37 @@
                     </div>
                 </div>
 
+                <!-- Phase B Parity Guardrails -->
+                <div class="form-section">
+                    <h3 class="section-title"><i class="fa-solid fa-shield-halved"></i> Phase B Parity Guardrails</h3>
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label for="bt_entry_cutoff_time">Entry Cutoff (IST)</label>
+                            <input type="text" id="bt_entry_cutoff_time" name="entry_cutoff_time" value="14:15" placeholder="14:15">
+                        </div>
+                        <div class="form-group half">
+                            <label for="bt_min_day_high">Min Day High (₹)</label>
+                            <input type="number" id="bt_min_day_high" name="min_day_high" value="90" min="0" step="5">
+                        </div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label for="bt_runaway_block_pct">Runaway Shield (%)</label>
+                            <input type="number" id="bt_runaway_block_pct" name="runaway_block_pct" value="50" min="0" step="5">
+                        </div>
+                        <div class="form-group half">
+                            <label for="bt_post_sl_cooldown">SL Cooldown (s)</label>
+                            <input type="number" id="bt_post_sl_cooldown" name="post_sl_cooldown_seconds" value="20" min="0" step="5">
+                        </div>
+                    </div>
+                    <div class="guardrail-toggles-grid">
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="bt_enable_2sl" checked> 2-SL Freeze</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="bt_1_win_done" checked> 1-Win-Done</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="bt_runaway_unlock" checked> Runaway Unlock</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="bt_realistic_charges" checked> Zerodha Charges</label>
+                    </div>
+                </div>
+
                 <button type="submit" id="run-backtest-btn" class="btn btn-primary">
                     <span class="btn-text">Run Backtest</span>
                     <i class="fa-solid fa-play btn-icon"></i>
@@ -290,6 +321,6 @@
     </div>
 
     <!-- Main JavaScript App -->
-    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/app.js') }}?v=14.0"></script>
 </body>
 </html>

@@ -78,6 +78,18 @@ document.addEventListener('DOMContentLoaded', () => {
             
             const autoPilotToggle = document.getElementById('auto-pilot-toggle');
             autoPilotToggle.checked = !!config.auto_pilot;
+
+            // Phase B Guardrails & Risk controls
+            document.getElementById('entry_cutoff_time').value = config.entry_cutoff_time ?? '14:15';
+            document.getElementById('min_day_high').value = config.min_day_high ?? 90;
+            document.getElementById('runaway_block_pct').value = config.runaway_block_pct ?? 50;
+            document.getElementById('post_sl_cooldown_seconds').value = config.post_sl_cooldown_seconds ?? 20;
+            document.getElementById('daily_loss_limit_pct').value = config.daily_loss_limit_pct ?? 6;
+            document.getElementById('enable_2sl_trend_freeze').checked = config.enable_2sl_trend_freeze !== false;
+            document.getElementById('lock_leg_after_target_win').checked = config.lock_leg_after_target_win !== false;
+            document.getElementById('runaway_unlock_on_reversion').checked = config.runaway_unlock_on_reversion !== false;
+            document.getElementById('resting_limit_entries').checked = config.resting_limit_entries !== false;
+            document.getElementById('realistic_paper_charges').checked = config.realistic_paper_charges !== false;
             
             // Zerodha config loading
             document.getElementById('kite_api_key').value = config.kite_api_key || '';
@@ -87,20 +99,56 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('kite_totp_secret').value = config.kite_totp_secret || '';
             
             updateAutopilotBadge(!!config.auto_pilot, liveManagerRunningState);
-            const rulesPill = document.getElementById('active-rules-pill');
-            if (rulesPill) {
-                const tags = [];
-                if (config.enable_2sl_trend_freeze !== false) tags.push('2-SL Freeze');
-                if (config.lock_leg_after_target_win !== false) tags.push('1-Win-Done');
-                tags.push(`${config.post_sl_cooldown_seconds ?? 20}s Guard`);
-                if (config.resting_limit_entries !== false) tags.push('Resting Limit');
-                if (config.realistic_paper_charges !== false) tags.push('Zerodha Charges');
-                if (config.entry_cutoff_time !== '') tags.push(`${config.entry_cutoff_time || '14:15'} Cutoff`);
-                rulesPill.textContent = `Active Guardrails: ${tags.join(' | ')}`;
-            }
+            renderActiveRulesPill(config);
         } catch (error) {
             console.error('Error loading config:', error);
         }
+    }
+
+    function renderActiveRulesPill(config) {
+        const rulesPill = document.getElementById('active-rules-pill');
+        if (!rulesPill) return;
+        const tags = [];
+        if (config.enable_2sl_trend_freeze !== false) tags.push('2-SL Freeze');
+        if (config.lock_leg_after_target_win !== false) tags.push('1-Win-Done');
+        tags.push(`${config.post_sl_cooldown_seconds ?? 20}s Guard`);
+        if (config.resting_limit_entries !== false) tags.push('Resting Limit');
+        if (config.realistic_paper_charges !== false) tags.push('Zerodha Charges');
+        if ((config.entry_cutoff_time ?? '14:15') !== '') tags.push(`${config.entry_cutoff_time || '14:15'} Cutoff`);
+        if ((config.min_day_high ?? 90) > 0) tags.push(`Min X ₹${config.min_day_high ?? 90}`);
+        rulesPill.textContent = `Active Guardrails: ${tags.join(' | ')}`;
+    }
+
+    function collectLiveConfigPayload() {
+        return {
+            mode: document.getElementById('feed-mode').value,
+            strategy_type: document.getElementById('strategy_type').value,
+            strike_offset_pe: parseInt(document.getElementById('strike_offset_pe').value),
+            strike_offset_ce: parseInt(document.getElementById('strike_offset_ce').value),
+            entry_discount: parseFloat(document.getElementById('entry_discount').value),
+            lot_1_target: parseFloat(document.getElementById('lot_1_target').value),
+            max_reentries: parseInt(document.getElementById('max_reentries').value),
+            lot_size: parseInt(document.getElementById('lot_size').value),
+            capital: parseFloat(document.getElementById('capital').value),
+            iv: configIv,
+            r: configR,
+            auto_pilot: document.getElementById('auto-pilot-toggle').checked,
+            entry_cutoff_time: document.getElementById('entry_cutoff_time').value.trim(),
+            min_day_high: parseFloat(document.getElementById('min_day_high').value || '0'),
+            runaway_block_pct: parseFloat(document.getElementById('runaway_block_pct').value || '0'),
+            post_sl_cooldown_seconds: parseInt(document.getElementById('post_sl_cooldown_seconds').value || '0'),
+            daily_loss_limit_pct: parseFloat(document.getElementById('daily_loss_limit_pct').value || '6'),
+            enable_2sl_trend_freeze: document.getElementById('enable_2sl_trend_freeze').checked,
+            lock_leg_after_target_win: document.getElementById('lock_leg_after_target_win').checked,
+            runaway_unlock_on_reversion: document.getElementById('runaway_unlock_on_reversion').checked,
+            resting_limit_entries: document.getElementById('resting_limit_entries').checked,
+            realistic_paper_charges: document.getElementById('realistic_paper_charges').checked,
+            kite_api_key: document.getElementById('kite_api_key').value,
+            kite_api_secret: document.getElementById('kite_api_secret').value,
+            kite_user_id: document.getElementById('kite_user_id').value,
+            kite_password: document.getElementById('kite_password').value,
+            kite_totp_secret: document.getElementById('kite_totp_secret').value
+        };
     }
 
     function updateAutopilotBadge(enabled, running = false) {
@@ -147,25 +195,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Bind Save Config button click
     document.getElementById('save-config-btn').addEventListener('click', async () => {
         writeToTerminal('>> SYSTEM: Saving strategy parameters to configuration...', 'system');
-        const payload = {
-            mode: document.getElementById('feed-mode').value,
-            strategy_type: document.getElementById('strategy_type').value,
-            strike_offset_pe: parseInt(document.getElementById('strike_offset_pe').value),
-            strike_offset_ce: parseInt(document.getElementById('strike_offset_ce').value),
-            entry_discount: parseFloat(document.getElementById('entry_discount').value),
-            lot_1_target: parseFloat(document.getElementById('lot_1_target').value),
-            max_reentries: parseInt(document.getElementById('max_reentries').value),
-            lot_size: parseInt(document.getElementById('lot_size').value),
-            capital: parseFloat(document.getElementById('capital').value),
-            iv: configIv,
-            r: configR,
-            auto_pilot: document.getElementById('auto-pilot-toggle').checked,
-            kite_api_key: document.getElementById('kite_api_key').value,
-            kite_api_secret: document.getElementById('kite_api_secret').value,
-            kite_user_id: document.getElementById('kite_user_id').value,
-            kite_password: document.getElementById('kite_password').value,
-            kite_totp_secret: document.getElementById('kite_totp_secret').value
-        };
+        const payload = collectLiveConfigPayload();
         try {
             const res = await fetch('/api/live/config', {
                 method: 'POST',
@@ -174,6 +204,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             const data = await res.json();
             if (res.ok) {
+                renderActiveRulesPill(data.config || payload);
                 writeToTerminal('>> SYSTEM: Configuration saved successfully.', 'system');
                 const saveBtn = document.getElementById('save-config-btn');
                 const origBg = saveBtn.style.background;
@@ -262,25 +293,7 @@ document.addEventListener('DOMContentLoaded', () => {
         
         // Auto-save the config values first
         writeToTerminal('>> SYSTEM: Saving configuration details...', 'system');
-        const payloadConfig = {
-            mode: document.getElementById('feed-mode').value,
-            strategy_type: document.getElementById('strategy_type').value,
-            strike_offset_pe: parseInt(document.getElementById('strike_offset_pe').value),
-            strike_offset_ce: parseInt(document.getElementById('strike_offset_ce').value),
-            entry_discount: parseFloat(document.getElementById('entry_discount').value),
-            lot_1_target: parseFloat(document.getElementById('lot_1_target').value),
-            max_reentries: parseInt(document.getElementById('max_reentries').value),
-            lot_size: parseInt(document.getElementById('lot_size').value),
-            capital: parseFloat(document.getElementById('capital').value),
-            iv: configIv,
-            r: configR,
-            auto_pilot: document.getElementById('auto-pilot-toggle').checked,
-            kite_api_key: document.getElementById('kite_api_key').value,
-            kite_api_secret: document.getElementById('kite_api_secret').value,
-            kite_user_id: document.getElementById('kite_user_id').value,
-            kite_password: document.getElementById('kite_password').value,
-            kite_totp_secret: document.getElementById('kite_totp_secret').value
-        };
+        const payloadConfig = collectLiveConfigPayload();
         try {
             await fetch('/api/live/config', {
                 method: 'POST',

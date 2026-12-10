@@ -11,8 +11,8 @@
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Main Stylesheets -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=13.0">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=13.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=14.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=14.0">
     <!-- Chart.js CDN -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -118,6 +118,46 @@
                             <label>Ticker Symbol</label>
                             <input type="text" value="NIFTY Index" disabled class="disabled-input">
                         </div>
+                    </div>
+                </div>
+
+                <!-- Phase B Risk & Guardrails -->
+                <div class="form-section">
+                    <h3 class="section-title"><i class="fa-solid fa-shield-halved"></i> Risk & Guardrails</h3>
+
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label for="entry_cutoff_time">Entry Cutoff (IST)</label>
+                            <input type="text" id="entry_cutoff_time" name="entry_cutoff_time" value="14:15" placeholder="14:15">
+                        </div>
+                        <div class="form-group half">
+                            <label for="min_day_high">Min Day High (₹)</label>
+                            <input type="number" id="min_day_high" name="min_day_high" value="90" min="0" step="5">
+                        </div>
+                    </div>
+
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label for="runaway_block_pct">Runaway Shield (%)</label>
+                            <input type="number" id="runaway_block_pct" name="runaway_block_pct" value="50" min="0" step="5">
+                        </div>
+                        <div class="form-group half">
+                            <label for="post_sl_cooldown_seconds">SL Cooldown (s)</label>
+                            <input type="number" id="post_sl_cooldown_seconds" name="post_sl_cooldown_seconds" value="20" min="0" step="5">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="daily_loss_limit_pct">Daily Drawdown Limit (%)</label>
+                        <input type="number" id="daily_loss_limit_pct" name="daily_loss_limit_pct" value="6" min="1" max="50" step="0.5">
+                    </div>
+
+                    <div class="guardrail-toggles-grid">
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="enable_2sl_trend_freeze" checked> 2-SL Freeze</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="lock_leg_after_target_win" checked> 1-Win-Done</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="runaway_unlock_on_reversion" checked> Runaway Unlock</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="resting_limit_entries" checked> Resting Limit</label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="realistic_paper_charges" checked> Zerodha Fees</label>
                     </div>
                 </div>
 
@@ -501,6 +541,6 @@
     </div>
 
     <!-- Main JavaScript App -->
-    <script src="{{ url_for('static', filename='js/live.js') }}?v=13.0"></script>
+    <script src="{{ url_for('static', filename='js/live.js') }}?v=14.0"></script>
 </body>
 </html>

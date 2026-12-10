@@ -165,8 +165,8 @@ class KiteBrokerMixin:
             return False
 
     def place_zerodha_sl_order(self, symbol, quantity, trigger_price, price=0.0):
-        """Place a hard Stop-Loss Limit (SL-L) order on Zerodha exchange."""
-        return self.place_zerodha_order(symbol, "BUY", quantity, order_type="SL", trigger_price=trigger_price, price=price)
+        """Place a hard Stop-Loss Limit (SL-L) order on Zerodha exchange with 1 fast rejection check."""
+        return self.place_zerodha_order(symbol, "BUY", quantity, order_type="SL", trigger_price=trigger_price, price=price, wait_polls=1)
 
     def _get_order_snapshot(self, order_id):
         """Fetch latest status, filled quantity, and average price for a Zerodha order."""

@@ -152,6 +152,19 @@ def _internal_error(context, exc):
     traceback.print_exc()
     return jsonify({'error': 'Internal server error processing request.'}), 500
 
+def _parse_bool_arg(val, default=True):
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ('1', 'true', 'yes', 'on'):
+        return True
+    if s in ('0', 'false', 'no', 'off', ''):
+        return False
+    return bool(default)
+
+
 def _get_stopped_hydration(live_mgr, now_ist=None):
     from live_feed import load_strategy_config, get_today_trade_summary
     config = load_strategy_config()
@@ -263,6 +276,7 @@ def api_backtest():
             post_sl_cooldown_seconds=int(data.get('post_sl_cooldown_seconds', cfg.get('post_sl_cooldown_seconds', 20))),
             entry_cutoff_time=str(data.get('entry_cutoff_time', cfg.get('entry_cutoff_time', '14:15')) or ''),
             realistic_charges=bool(data.get('realistic_charges', cfg.get('realistic_paper_charges', True))),
+            min_day_high=float(data.get('min_day_high', cfg.get('min_day_high', 90.0)) or 0.0),
         )
         
         # Calculate performance metrics
@@ -340,12 +354,13 @@ def api_upload_csv():
             iv=iv,
             r=r,
             runaway_block_pct=float(request.form.get('runaway_block_pct', cfg.get('runaway_block_pct', 50.0))) / 100.0,
-            runaway_unlock=bool(cfg.get('runaway_unlock_on_reversion', True)),
-            max_consec_sl=2 if cfg.get('enable_2sl_trend_freeze', True) else 0,
-            lock_leg_after_target_win=bool(cfg.get('lock_leg_after_target_win', True)),
-            post_sl_cooldown_seconds=int(cfg.get('post_sl_cooldown_seconds', 20)),
+            runaway_unlock=_parse_bool_arg(request.form.get('runaway_unlock_on_reversion'), cfg.get('runaway_unlock_on_reversion', True)),
+            max_consec_sl=int(request.form.get('max_consec_sl', 2 if cfg.get('enable_2sl_trend_freeze', True) else 0)),
+            lock_leg_after_target_win=_parse_bool_arg(request.form.get('lock_leg_after_target_win'), cfg.get('lock_leg_after_target_win', True)),
+            post_sl_cooldown_seconds=int(request.form.get('post_sl_cooldown_seconds', cfg.get('post_sl_cooldown_seconds', 20))),
             entry_cutoff_time=str(request.form.get('entry_cutoff_time', cfg.get('entry_cutoff_time', '14:15')) or ''),
-            realistic_charges=bool(cfg.get('realistic_paper_charges', True)),
+            realistic_charges=_parse_bool_arg(request.form.get('realistic_charges'), cfg.get('realistic_paper_charges', True)),
+            min_day_high=float(request.form.get('min_day_high', cfg.get('min_day_high', 90.0)) or 0.0),
         )
         
         metrics = generate_performance_metrics(trades, lot_size=lot_size, initial_capital=capital)
@@ -504,7 +519,7 @@ def api_live_config():
             for int_key in ['strike_offset_pe', 'strike_offset_ce', 'max_reentries', 'lot_size', 'post_sl_cooldown_seconds']:
                 if int_key in data:
                     config[int_key] = int(data[int_key])
-            for float_key in ['capital', 'entry_discount', 'lot_1_target', 'iv', 'r', 'daily_loss_limit_pct', 'runaway_block_pct']:
+            for float_key in ['capital', 'entry_discount', 'lot_1_target', 'iv', 'r', 'daily_loss_limit_pct', 'runaway_block_pct', 'min_day_high']:
                 if float_key in data:
                     config[float_key] = float(data[float_key])
             for bool_key in ['enable_2sl_trend_freeze', 'lock_leg_after_target_win', 'realistic_paper_charges', 'resting_limit_entries', 'runaway_unlock_on_reversion']:
@@ -563,6 +578,8 @@ def api_live_config():
                     live_manager.runaway_block_pct = float(data['runaway_block_pct']) / 100.0
                 if 'runaway_unlock_on_reversion' in data:
                     live_manager.runaway_unlock_on_reversion = bool(data['runaway_unlock_on_reversion'])
+                if 'min_day_high' in data:
+                    live_manager.min_day_high = float(data['min_day_high'] or 0.0)
             
             return jsonify({'status': 'success', 'config': _mask_config_secrets(config)})
     except Exception as e:

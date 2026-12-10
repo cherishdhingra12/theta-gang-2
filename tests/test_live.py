@@ -2295,6 +2295,179 @@ class TestLiveFeedEngine(unittest.TestCase):
         anomalies = [a['category'] for a in live_feed.load_symbol_knowledge().get('anomalies', [])]
         self.assertIn('LOW_MEMORY_WARNING', anomalies)
 
+    def test_live_real_target_lot1_reduces_sl_before_market_buy_and_aborts_if_sl_filled(self):
+        """Phase 1.1: Target (Lot 1) reduces SL-L 2->1 lot BEFORE MARKET BUY and aborts if SL-L already filled."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE_REAL"
+        mgr.lot_size = 65
+        mgr.strategy_state = {'CE': mgr._new_leg_state(), 'PE': mgr._new_leg_state()}
+        pe = mgr.strategy_state['PE']
+        pe.update({
+            'strike': 25850, 'position': 'SHORT_2_LOTS', 'entry_price': 180.0,
+            'day_high': 200.0, 'current_sl': 200.0, 'target': 120.0,
+            'sl_order_id': 'SL-2LOT', 'min_price': 120.0,
+        })
+        now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 10, 11, 0, 0))
+        events = []
+
+        mgr.kite = MagicMock()
+        def spy_modify(**kwargs):
+            events.append(('modify', kwargs.get('order_id'), kwargs.get('quantity'), kwargs.get('trigger_price')))
+            return 'SL-2LOT'
+        def spy_place(**kwargs):
+            events.append(('place', kwargs.get('transaction_type'), kwargs.get('order_type'), kwargs.get('quantity')))
+            return 'BUY-L1'
+        mgr.kite.modify_order.side_effect = spy_modify
+        mgr.kite.place_order.side_effect = spy_place
+        mgr.kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 120.0, "filled_quantity": 65}]
+
+        with patch.object(mgr, 'get_option_symbol', return_value='NFO:NIFTY26D1525850PE'), \
+             patch('live_feed.send_telegram_alert'):
+            mgr._evaluate_strategy_for_leg('PE', 119.5, 200.0, 119.5, now)
+
+        # modify(qty=65) MUST precede MARKET BUY(qty=65), followed by trailed SL trigger update
+        self.assertGreaterEqual(len(events), 2)
+        self.assertEqual(events[0][0], 'modify')
+        self.assertEqual(events[0][2], 65)
+        self.assertEqual(events[1], ('place', 'BUY', 'MARKET', 65))
+        self.assertEqual(pe['position'], 'SHORT_1_LOT')
+
+        # Race scenario: SL-L filled right before Target (Lot 1) modify -> abort MARKET BUY completely
+        mgr2 = LiveManager()
+        mgr2.mode = "LIVE_REAL"
+        mgr2.lot_size = 65
+        mgr2.strategy_state = {'CE': mgr2._new_leg_state(), 'PE': mgr2._new_leg_state()}
+        pe2 = mgr2.strategy_state['PE']
+        pe2.update({
+            'strike': 25850, 'position': 'SHORT_2_LOTS', 'entry_price': 180.0,
+            'day_high': 200.0, 'current_sl': 200.0, 'target': 120.0,
+            'sl_order_id': 'SL-2LOT', 'min_price': 120.0,
+        })
+        mgr2.kite = MagicMock()
+        mgr2.kite.modify_order.side_effect = Exception("Order already completed")
+        mgr2.kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 200.0, "filled_quantity": 130}]
+        with patch.object(mgr2, 'get_option_symbol', return_value='NFO:NIFTY26D1525850PE'), \
+             patch('live_feed.send_telegram_alert'):
+            mgr2._evaluate_strategy_for_leg('PE', 119.5, 200.0, 119.5, now)
+        mgr2.kite.place_order.assert_not_called()
+        self.assertIsNone(pe2['position'])
+
+    def test_place_zerodha_sl_order_uses_single_fast_poll(self):
+        """Phase 1.2: place_zerodha_sl_order performs only 1 poll check on open SL-L (no 3s stall)."""
+        mgr = LiveManager()
+        mgr.kite = MagicMock()
+        mgr.kite.VARIETY_REGULAR = 'regular'
+        mgr.kite.EXCHANGE_NFO = 'NFO'
+        mgr.kite.PRODUCT_NRML = 'NRML'
+        mgr.kite.place_order.return_value = 'SL-ORD-1'
+        mgr.kite.order_history.return_value = [{"status": "TRIGGER PENDING", "average_price": 0.0, "filled_quantity": 0}]
+        with patch('live_feed.time.sleep') as mock_sleep:
+            res = mgr.place_zerodha_sl_order('NFO:NIFTY26D1525850PE', 130, 200.0)
+        self.assertEqual(res['status'], 'OPEN')
+        self.assertEqual(mgr.kite.order_history.call_count, 1)
+        # Only 1x throttle 0.1s + 1x wait_poll 0.5s
+        self.assertEqual(mock_sleep.call_count, 2)
+
+    def test_sync_session_restores_consec_sl_and_trend_frozen_without_live_state(self):
+        """Phase 1.3: Without live_state.json, _sync_session reconstructs consec_sl & trend_frozen from ledger."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.lot_size = 65
+        mgr.enable_2sl_trend_freeze = True
+        mgr.strategy_state = {'CE': mgr._new_leg_state(), 'PE': mgr._new_leg_state()}
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 10, 11, 30, 0))
+        today_str = now.strftime('%Y-%m-%d')
+        with open(live_feed.TRADES_PATH, 'w') as f:
+            json.dump([
+                {'date': today_str, 'type': 'PE', 'pnl': -2000.0, 'charges': 100.0, 'net_pnl': -2100.0, 'reason': 'Stop Loss (Initial)', 'entry_time': '09:40:00'},
+                {'date': today_str, 'type': 'PE', 'pnl': -1800.0, 'charges': 100.0, 'net_pnl': -1900.0, 'reason': 'Stop Loss (Initial)', 'entry_time': '10:15:00'},
+            ], f)
+        import pandas as pd
+        bars = pd.DataFrame([{'Datetime': ist.localize(datetime.datetime(2026, 12, 10, 9, 30)), 'Open': 25750.0, 'High': 25760.0, 'Low': 25740.0, 'Close': 25750.0}])
+        with patch('engine.download_nifty_spot_data', return_value=bars), \
+             patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
+            mgr._sync_session(now)
+        self.assertEqual(mgr.strategy_state['PE']['consec_sl'], 2)
+        self.assertTrue(mgr.strategy_state['PE']['trend_frozen'])
+
+    def test_min_day_high_floor_and_eod_slippage_health_telemetry(self):
+        """Phase 2.3 & 3.1: min_day_high blocks cheap options; EOD persists slippage_stats & health_score."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.lot_size = 65
+        mgr.min_day_high = 90.0
+        mgr.resting_limit_entries = False
+        mgr.kite = MagicMock()
+        mgr.kite.basket_order_margins.return_value = {"final": {"total": 180000.0}}
+        ist = pytz.timezone('Asia/Kolkata')
+        t0 = ist.localize(datetime.datetime(2026, 12, 10, 10, 0, 0))
+        mgr.strategy_state = {'CE': mgr._new_leg_state(), 'PE': mgr._new_leg_state()}
+        mgr.strategy_state['PE'].update({'strike': 25850, 'day_high': 80.0, 'price': 80.0, 'open_premium': 78.0, 'above_entry_threshold': True})
+        with patch('live_feed.live_manager', mgr):
+            mgr._evaluate_strategy_for_leg('PE', 72.0, 80.0, 72.0, t0)
+        self.assertIsNone(mgr.strategy_state['PE']['position'])
+
+        # Valid strike above min_day_high enters & logs slippage + health_score at EOD
+        mgr.strategy_state['PE'].update({'day_high': 200.0, 'price': 200.0, 'open_premium': 195.0, 'above_entry_threshold': True, '_min_high_warned': False})
+        with patch('live_feed.live_manager', mgr):
+            mgr._evaluate_strategy_for_leg('PE', 180.0, 200.0, 180.0, t0 + datetime.timedelta(minutes=1))
+            self.assertEqual(mgr.strategy_state['PE']['position'], 'SHORT_2_LOTS')
+            mgr._evaluate_strategy_for_leg('PE', 120.0, 200.0, 120.0, t0 + datetime.timedelta(minutes=5))
+        mgr._session_telemetry['ws_disconnects'] = 1
+        with patch('live_feed.send_telegram_alert'), patch('live_feed.send_telegram_document_async'):
+            mgr._run_eod_self_audit(ist.localize(datetime.datetime(2026, 12, 10, 15, 26, 0)))
+        kb = live_feed.load_symbol_knowledge()
+        today_tel = next(h for h in kb['daily_telemetry'] if h['date'] == '2026-12-10')
+        self.assertEqual(today_tel['health_score'], 95)
+        self.assertGreaterEqual(today_tel['slippage_stats']['samples'], 2)
+
+    def test_live_real_balance_does_not_double_count_realized_pnl(self):
+        """Phase 1.3: LIVE_REAL tick account.balance uses broker equity directly without double-counting PnL."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE_REAL"
+        mgr.status = "RUNNING"
+        mgr.session_id = 1
+        mgr.capital = 500000.0
+        mgr.realized_pnl = -10000.0
+        mgr.realized_charges = 150.0
+        mgr.lot_size = 65
+        mgr.kite_configured = True
+        mgr.kite = MagicMock()
+        mgr.feed_source = "ZERODHA"
+        mgr.websocket_active = True
+        mgr.last_websocket_tick_time = datetime.datetime.now(datetime.timezone.utc)
+        mgr.strategy_state = {'PE': mgr._new_leg_state(), 'CE': mgr._new_leg_state()}
+        mgr.strategy_state['PE'].update({'strike': 25850, 'day_high': 200.0, 'price': 180.0})
+        mgr.strategy_state['CE'].update({'strike': 25650, 'day_high': 180.0, 'price': 160.0})
+        mgr.kite.quote.return_value = {
+            'NSE:NIFTY 50': {'last_price': 25750.0},
+            'NFO:NIFTY26D1525850PE': {'last_price': 180.0, 'ohlc': {'high': 200.0, 'low': 170.0}},
+            'NFO:NIFTY26D1525650CE': {'last_price': 160.0, 'ohlc': {'high': 180.0, 'low': 150.0}},
+        }
+        q = mgr.register_client()
+        fixed_now = pytz.timezone('Asia/Kolkata').localize(datetime.datetime(2026, 12, 10, 10, 30, 0))
+        def stop_after_one(_secs):
+            mgr.status = "STOPPED"
+        with patch.object(mgr, 'get_current_time', return_value=fixed_now), \
+             patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch.object(mgr, '_sync_session'), \
+             patch.object(mgr, '_reconcile_peak_x_from_exchange'), \
+             patch.object(mgr, '_sync_active_sl_orders'), \
+             patch.object(mgr, 'get_live_broker_margins', return_value={"available": 490000.0, "utilised": 0.0, "total": 490000.0}), \
+             patch.object(mgr, 'get_margin_metrics', return_value={}), \
+             patch('live_feed.time.sleep', side_effect=stop_after_one):
+            mgr._run_loop(1)
+        ticks = []
+        while not q.empty():
+            pkt = q.get_nowait()
+            if pkt.get('event') == 'tick':
+                ticks.append(pkt)
+        mgr.unregister_client(q)
+        self.assertEqual(len(ticks), 1)
+        self.assertAlmostEqual(ticks[0]['account']['balance'], 490000.0, places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

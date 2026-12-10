@@ -18,7 +18,8 @@
 - [x] Run empirical + 1-month spot backtest comparison in `.planning/PHASE2_ANALYSIS.md` (`PE_SELL` PF `2.00` / MaxDD `1.35%` vs `BOTH` PF `1.29` / MaxDD `3.80%`).
 - [ ] Accumulate 10 `LIVE` clean parity validation sessions before switching `config.json` to `LIVE_REAL`.
 
-### Phase 3: Security & Controlled Real-Money Rollout *(Local Hardening Done; Post-Close VPS Rollout)*
+### Phase 3: Security & Controlled Real-Money Rollout *(Nginx & Completion Parity Done; Validation Gate Ongoing)*
 - [x] Add HTTPS reverse proxy template (`deploy/Caddyfile`), bind Nginx to `127.0.0.1:8001` (`deploy/nginx-nifty-dashboard.conf`) for SSH tunnel access, and step-by-step rollout checklist (`deploy/PHASE3_ROLLOUT.md`).
-- [x] Deploy Phase 1 code to Oracle VPS (`140.238.241.115`) post-market (Nov 26 `16:02 IST`, 35/35 VPS tests passing, `nifty-bot.service` healthy).
-- [ ] Apply `127.0.0.1:8001` Nginx bind + deploy post-`15:30 IST` on `2026-12-10`, verify live `basket_order_margins()` with funded capital (`₹4.25L–₹4.50L` for `PE_SELL` or `₹6.00L–₹6.50L` for `BOTH`), and start 2-week `LIVE_REAL` burn-in after completing the `10/10` parity gate.
+- [x] Deploy Phase 1 code to Oracle VPS (`140.238.241.115`) and apply `127.0.0.1:8001` Nginx bind with HttpOnly session cookies & CSRF protection.
+- [x] Complete final `LIVE_REAL` execution, backtester/playback `65x` charge parity, `min_day_high=90.0` floor, slippage/health EOD telemetry, and `/live` + `/` guardrail UI exposure (`85/85` tests).
+- [ ] Complete remaining `8` of `10` clean `1:1` Virtual `LIVE` parity sessions (`2/10` done: `2026-12-09`, `2026-12-10`), run `1`-lot `LIVE_REAL` smoke session with funded capital (`₹4.25L–₹4.50L` for `PE_SELL` or `₹6.00L–₹6.50L` for `BOTH`), then begin full `LIVE_REAL` burn-in.

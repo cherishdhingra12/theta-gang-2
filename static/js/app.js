@@ -59,6 +59,14 @@ document.addEventListener('DOMContentLoaded', () => {
             const maxReentries = document.getElementById('max_reentries').value;
             const lotSize = document.getElementById('lot_size').value;
             const capital = document.getElementById('capital').value;
+            const entryCutoffTime = (document.getElementById('bt_entry_cutoff_time')?.value ?? '14:15').trim();
+            const minDayHigh = document.getElementById('bt_min_day_high')?.value ?? '90';
+            const runawayBlockPct = document.getElementById('bt_runaway_block_pct')?.value ?? '50';
+            const postSlCooldown = document.getElementById('bt_post_sl_cooldown')?.value ?? '20';
+            const enable2Sl = document.getElementById('bt_enable_2sl')?.checked ?? true;
+            const lock1Win = document.getElementById('bt_1_win_done')?.checked ?? true;
+            const runawayUnlock = document.getElementById('bt_runaway_unlock')?.checked ?? true;
+            const realisticCharges = document.getElementById('bt_realistic_charges')?.checked ?? true;
             
             if (mode === 'simulated') {
                 // Parse API parameters
@@ -72,7 +80,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     strike_offset_pe: strikeOffsetPe, strike_offset_ce: strikeOffsetCe,
                     entry_discount: entryDiscount, lot_1_target: lot1Target,
                     max_reentries: maxReentries, lot_size: lotSize,
-                    iv, r, capital
+                    iv, r, capital,
+                    entry_cutoff_time: entryCutoffTime,
+                    min_day_high: parseFloat(minDayHigh || '0'),
+                    runaway_block_pct: parseFloat(runawayBlockPct || '0'),
+                    post_sl_cooldown_seconds: parseInt(postSlCooldown || '0'),
+                    max_consec_sl: enable2Sl ? 2 : 0,
+                    lock_leg_after_target_win: lock1Win,
+                    runaway_unlock_on_reversion: runawayUnlock,
+                    realistic_charges: realisticCharges
                 };
                 
                 const response = await fetch('/api/backtest', {
@@ -104,6 +120,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 formData.append('max_reentries', maxReentries);
                 formData.append('lot_size', lotSize);
                 formData.append('capital', capital);
+                formData.append('entry_cutoff_time', entryCutoffTime);
+                formData.append('min_day_high', minDayHigh);
+                formData.append('runaway_block_pct', runawayBlockPct);
+                formData.append('post_sl_cooldown_seconds', postSlCooldown);
+                formData.append('max_consec_sl', enable2Sl ? '2' : '0');
+                formData.append('lock_leg_after_target_win', lock1Win ? 'true' : 'false');
+                formData.append('runaway_unlock_on_reversion', runawayUnlock ? 'true' : 'false');
+                formData.append('realistic_charges', realisticCharges ? 'true' : 'false');
                 
                 const response = await fetch('/api/upload-csv', {
                     method: 'POST',
