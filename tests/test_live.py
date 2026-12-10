@@ -2025,6 +2025,39 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertTrue(tel.get("broker_verified"))
         self.assertEqual(tel.get("open_bot_qty"), 65)
 
+    def test_html_login_session_cookie_and_basic_auth_coexist(self):
+        """Browser HTML requests redirect to /login and persist HttpOnly session cookies while API keeps 401 Basic Auth."""
+        import app as flask_app
+        with patch.dict(os.environ, {'BASIC_AUTH_USER': 'u1', 'BASIC_AUTH_PASS': 'p1'}), \
+             flask_app.app.test_client() as client:
+            # Unauthenticated API call stays 401
+            api_unauth = client.get('/api/live/config')
+            self.assertEqual(api_unauth.status_code, 401)
+
+            # Unauthenticated browser HTML page redirects to /login?next=/live
+            html_unauth = client.get('/live', headers={'Accept': 'text/html'})
+            self.assertEqual(html_unauth.status_code, 302)
+            self.assertIn('/login?next=/live', html_unauth.headers.get('Location', ''))
+
+            # Invalid credentials return 401
+            bad_post = client.post('/login', data={'username': 'u1', 'password': 'wrong', 'next': '/live'})
+            self.assertEqual(bad_post.status_code, 401)
+
+            # Valid POST login sets session cookie and blocks external open-redirect //evil.com
+            ok_post = client.post('/login', data={'username': 'u1', 'password': 'p1', 'next': '//evil.com'})
+            self.assertEqual(ok_post.status_code, 302)
+            self.assertTrue(ok_post.headers.get('Location', '').endswith('/live'))
+            cookie_hdr = ok_post.headers.get('Set-Cookie', '')
+            self.assertIn('HttpOnly', cookie_hdr)
+
+            # Session cookie unlocks both /live and /api/live/config
+            self.assertEqual(client.get('/live').status_code, 200)
+            self.assertEqual(client.get('/api/live/config').status_code, 200)
+
+            # Logout clears session
+            client.get('/logout')
+            self.assertEqual(client.get('/api/live/config').status_code, 401)
+
 
 if __name__ == '__main__':
     unittest.main()

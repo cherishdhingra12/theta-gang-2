@@ -6,6 +6,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'backtester'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'live_bot'))
 import fcntl
 import datetime
+import hashlib
+import hmac
+import html
 import queue
 import json
 import pytz
@@ -41,18 +44,41 @@ def acquire_lock():
         print("CRITICAL: Another instance of the nifty-bot is already running. Exiting to prevent duplication.")
         sys.exit(1)
 
-from flask import Flask, request, jsonify, render_template, Response, send_from_directory
+from flask import Flask, request, jsonify, render_template, Response, send_from_directory, session, redirect, url_for
 from engine import download_nifty_spot_data, run_backtest, generate_performance_metrics
 from playback import playback_manager
 from live_feed import live_manager
 import pandas as pd
 
 app = Flask(__name__, template_folder='templates', static_folder='static')
+app.secret_key = (
+    os.environ.get('FLASK_SECRET_KEY')
+    or hmac.new(
+        b'theta_gang_2_web_session_v1',
+        f"{os.environ.get('BASIC_AUTH_USER', 'admin')}:{os.environ.get('BASIC_AUTH_PASS', 'admin')}:{os.environ.get('KITE_API_SECRET', '')}".encode('utf-8'),
+        hashlib.sha256,
+    ).digest()
+)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    PERMANENT_SESSION_LIFETIME=datetime.timedelta(days=7),
+)
+
+def _safe_next_url(target):
+    if isinstance(target, str) and target.startswith('/') and not target.startswith('//'):
+        return target
+    return '/live'
 
 def check_auth(username, password):
     expected_user = os.environ.get('BASIC_AUTH_USER', 'admin')
     expected_pass = os.environ.get('BASIC_AUTH_PASS', 'admin')
-    return username == expected_user and password == expected_pass
+    return (
+        isinstance(username, str)
+        and isinstance(password, str)
+        and hmac.compare_digest(username.encode('utf-8'), expected_user.encode('utf-8'))
+        and hmac.compare_digest(password.encode('utf-8'), expected_pass.encode('utf-8'))
+    )
 
 def authenticate():
     return Response(
@@ -61,16 +87,67 @@ def authenticate():
         {'WWW-Authenticate': 'Basic realm="Login Required"'}
     )
 
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    next_url = _safe_next_url(request.values.get('next', '/live'))
+    error_msg = ''
+    status_code = 200
+    if request.method == 'POST':
+        username = request.form.get('username', '')
+        password = request.form.get('password', '')
+        if check_auth(username, password):
+            session.clear()
+            session.permanent = True
+            session['authenticated_user'] = username
+            return redirect(next_url)
+        error_msg = 'Invalid username or password.'
+        status_code = 401
+    err_html = f'<div style="color:#F87171;background:#450A0A;border:1px solid #991B1B;padding:10px;border-radius:8px;margin-bottom:14px;font-size:13px;">{html.escape(error_msg)}</div>' if error_msg else ''
+    return Response(f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Theta Gang 2 — Sign In</title>
+<style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0F19;color:#F9FAFB;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}}
+.card{{width:100%;max-width:360px;background:#111827;border:1px solid #1F2937;border-radius:14px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,0.5);}}
+h1{{margin:0 0 6px;font-size:20px;font-weight:700;}}
+p{{margin:0 0 20px;font-size:13px;color:#9CA3AF;}}
+label{{display:block;font-size:12px;color:#D1D5DB;margin-bottom:6px;}}
+input{{width:100%;box-sizing:border-box;padding:10px 12px;margin-bottom:14px;border-radius:8px;border:1px solid #374151;background:#0B0F19;color:#F9FAFB;font-size:14px;}}
+button{{width:100%;padding:11px;border:none;border-radius:8px;background:#2563EB;color:#fff;font-weight:600;font-size:14px;cursor:pointer;}}
+button:hover{{background:#1D4ED8;}}
+</style></head><body><div class="card">
+<h1>Theta Gang 2</h1><p>Sign in to access the Live Trading Console</p>{err_html}
+<form method="POST" action="/login">
+<input type="hidden" name="next" value="{html.escape(next_url, quote=True)}">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" autocomplete="username" required autofocus>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="submit">Sign In</button>
+</form></div></body></html>""", status=status_code, mimetype='text/html')
+
+@app.route('/logout', methods=['GET', 'POST'])
+def logout():
+    session.clear()
+    return redirect('/login')
+
 @app.before_request
 def require_authentication():
-    if request.endpoint == 'static':
+    if request.endpoint in ('static', 'login', 'logout'):
         return
     # Bypass auth for Zerodha authentication redirect containing request_token
     if 'request_token' in request.args:
         return
+    expected_user = os.environ.get('BASIC_AUTH_USER', 'admin')
+    sess_user = session.get('authenticated_user')
+    if isinstance(sess_user, str) and hmac.compare_digest(sess_user.encode('utf-8'), expected_user.encode('utf-8')):
+        return
     auth = request.authorization
-    if not auth or not check_auth(auth.username, auth.password):
-        return authenticate()
+    if auth and check_auth(auth.username, auth.password):
+        return
+    if request.method == 'GET' and not request.path.startswith('/api/') and request.accept_mimetypes.accept_html:
+        return redirect(url_for('login', next=request.full_path.rstrip('?')))
+    return authenticate()
 
 # Create necessary static/css, static/js, and templates directories if they don't exist
 os.makedirs(os.path.join(app.root_path, 'templates'), exist_ok=True)
