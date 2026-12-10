@@ -1,11 +1,12 @@
 # Phase 3: Security & Controlled `LIVE_REAL` Rollout Plan
 
 ## 1. Security Hardening (Pre-`LIVE_REAL`)
-- Do **not** expose `app.py` (`0.0.0.0:5001`) directly over plain HTTP on a public IP before switching to `LIVE_REAL` (Basic Auth credentials and `/api/live/control` + panic endpoints would otherwise traverse unencrypted HTTP).
-- Options (pick one):
-  1. **SSH Tunnel / Tailscale (Zero Extra Infra)**: Bind/restrict port `5001` via Oracle Cloud Security List / `ufw` to localhost only, and access locally via:
-     `ssh -L 5001:127.0.0.1:5001 ubuntu@140.238.241.115`
-  2. **HTTPS Reverse Proxy (`deploy/Caddyfile`)**: Install Caddy on the VPS, point a domain to `140.238.241.115`, and run Caddy using `deploy/Caddyfile` for automatic Let's Encrypt TLS.
+- Do **not** expose `app.py` (`127.0.0.1:5001`) or Nginx (`127.0.0.1:8001`) over plain HTTP on a public IP before switching to `LIVE_REAL` (Basic Auth credentials and `/api/live/control` + panic endpoints would otherwise traverse unencrypted HTTP).
+- **Recommended SSH Tunnel Mode** (`deploy/nginx-nifty-dashboard.conf` bound to `127.0.0.1:8001`):
+  - Nginx listens on `127.0.0.1:8001` only; access locally via:
+    `ssh -N -L 8001:127.0.0.1:8001 -i ~/.ssh/oracle_vm ubuntu@140.238.241.115`
+  - Then open `http://localhost:8001/live` in your browser.
+- **Alternative HTTPS Reverse Proxy (`deploy/Caddyfile`)**: Point a domain to `140.238.241.115` and run Caddy for automatic Let's Encrypt TLS.
 
 ## 2. Safe Deployment Protocol (Never Interrupt Open Market Hours)
 - Deploy **only** outside NSE hours (after `15:30 IST` or before `09:05 IST`) after confirming `live_state.json` has `0` open lots:

@@ -12,12 +12,13 @@
 - [x] Add SL-L Completion Verification & Double-Buy Guard (`_close_position_real`): query `kite.order_history(sl_order_id)` on SL hits, 15:15 square-off, and panic exit so already-filled exchange SLs never double-buy.
 - [x] Fix Prospective Pre-Trade Margin Guard (`calculate_margins` with `extra_leg`/`extra_lots` + realistic `₹1.70L/lot` SPAN+Exposure fallback aligned with `get_margin_metrics`).
 - [x] Add 5 mocked `LIVE_REAL` unit tests in `tests/test_live.py` (33/33 suite passing).
+- [x] Fix remaining 6 `LIVE_REAL` operational blockers: `14:15` entry cutoff + `engine.py` rule parity, `is_resting_real` order poll throttling + `ws.on_order_update` + odd partial cleanup, `market_protection=-1` + `_close_position_real` residual sweep, `_instruments_lock` + NFO pre-warmup + Watchdog `_sync_in_progress` guard.
 
 ### Phase 2: Forward Validation & CE-Leg Backtest Analysis *(Code/Backtest Done; Forward Sample Ongoing)*
 - [x] Run empirical + 1-month spot backtest comparison in `.planning/PHASE2_ANALYSIS.md` (`PE_SELL` PF `2.00` / MaxDD `1.35%` vs `BOTH` PF `1.29` / MaxDD `3.80%`).
-- [ ] Accumulate 10–15 `LIVE` forward sessions on Nov 23 safeguards before switching `config.json` to `LIVE_REAL`.
+- [ ] Accumulate 10 `LIVE` clean parity validation sessions before switching `config.json` to `LIVE_REAL`.
 
-### Phase 3: Security & Controlled Real-Money Rollout *(Artifacts Prepared; Deployed Phase 1 Post-Market)*
-- [x] Add HTTPS reverse proxy template (`deploy/Caddyfile`) and step-by-step rollout checklist (`deploy/PHASE3_ROLLOUT.md`).
+### Phase 3: Security & Controlled Real-Money Rollout *(Local Hardening Done; Post-Close VPS Rollout)*
+- [x] Add HTTPS reverse proxy template (`deploy/Caddyfile`), bind Nginx to `127.0.0.1:8001` (`deploy/nginx-nifty-dashboard.conf`) for SSH tunnel access, and step-by-step rollout checklist (`deploy/PHASE3_ROLLOUT.md`).
 - [x] Deploy Phase 1 code to Oracle VPS (`140.238.241.115`) post-market (Nov 26 `16:02 IST`, 35/35 VPS tests passing, `nifty-bot.service` healthy).
-- [ ] Enable HTTPS/SSH tunnel for dashboard access, verify live `basket_order_margins()` with funded capital (`₹4.25L–₹4.50L` for `PE_SELL` or `₹6.00L–₹6.50L` for `BOTH`), and start 2-week `LIVE_REAL` burn-in after the 15-session `BOTH` surveillance window.
+- [ ] Apply `127.0.0.1:8001` Nginx bind + deploy post-`15:30 IST` on `2026-12-10`, verify live `basket_order_margins()` with funded capital (`₹4.25L–₹4.50L` for `PE_SELL` or `₹6.00L–₹6.50L` for `BOTH`), and start 2-week `LIVE_REAL` burn-in after completing the `10/10` parity gate.

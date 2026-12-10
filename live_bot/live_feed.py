@@ -165,6 +165,7 @@ def load_strategy_config():
         "realistic_paper_charges": True,
         "daily_loss_limit_pct": 6.0,
         "resting_limit_entries": True,
+        "entry_cutoff_time": "14:15",
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -390,8 +391,11 @@ class LiveManager:
         self.realistic_paper_charges = True
         self.daily_loss_limit_pct = 0.06
         self.resting_limit_entries = True
+        self.entry_cutoff_time = "14:15"
         self.last_peak_reconcile_time = 0.0
         self.last_sl_sync_time = 0.0
+        self._instruments_lock = threading.Lock()
+        self._sync_in_progress = False
         
         # Current execution state
         self.spot_price = 0.0
@@ -481,12 +485,14 @@ class LiveManager:
             elif order_type == "LIMIT":
                 params["price"] = round_to_tick(price)
             elif order_type == "MARKET":
-                params["market_protection"] = 1.0
+                params["market_protection"] = -1
                 
             self.add_log(f"⚡ [REAL ORDER] Placing {transaction_type} {quantity} {tradingsymbol} ({order_type})...")
             order_id = self.kite.place_order(**params)
             self.add_log(f"✅ [REAL ORDER SUBMITTED] Order ID: {order_id}")
             
+            last_avg_price = float(params.get("price", trigger_price) or 0.0)
+            last_filled_qty = 0
             # Active status verification polling
             for attempt in range(int(wait_polls)):
                 time.sleep(0.5)
@@ -497,6 +503,10 @@ class LiveManager:
                         status = last_state.get("status")
                         avg_price = float(last_state.get("average_price", 0.0) or 0.0)
                         filled_qty = int(last_state.get("filled_quantity", 0) or 0)
+                        if avg_price > 0:
+                            last_avg_price = avg_price
+                        if filled_qty > last_filled_qty:
+                            last_filled_qty = filled_qty
                         if status == "COMPLETE":
                             self.add_log(f"🎯 [ORDER FILLED] {tradingsymbol} filled @ ₹{avg_price:.2f}")
                             send_telegram_alert(f"🎯 <b>ORDER FILLED</b>\n{transaction_type} {quantity} {tradingsymbol}\nPrice: ₹{avg_price:.2f}\nOrder ID: {order_id}")
@@ -512,7 +522,7 @@ class LiveManager:
                 except Exception as ex:
                     print(f"Error checking order status on attempt {attempt+1}: {ex}")
                 
-            return {"order_id": order_id, "status": "OPEN", "filled_price": params.get("price", trigger_price), "filled_quantity": 0}
+            return {"order_id": order_id, "status": "OPEN", "filled_price": last_avg_price, "filled_quantity": last_filled_qty}
         except Exception as e:
             self.add_log(f"🔴 [ORDER ERROR] {e}")
             send_telegram_alert(f"🚨 <b>ORDER FAILURE</b>\nSymbol: {symbol}\nError: {e}")
@@ -635,10 +645,43 @@ class LiveManager:
         remaining_qty = max(0, qty - already_filled)
         if remaining_qty > 0:
             res = self.place_zerodha_order(symbol, "BUY", remaining_qty, order_type="MARKET")
+            mkt_ord_id = res.get("order_id") if res else None
+            filled_now = int(res.get("filled_quantity", 0) or 0) if res else 0
             mkt_px = float(res["filled_price"]) if res and res.get("filled_price", 0) > 0 else float(fallback_price)
-            weighted_sum += remaining_qty * mkt_px
+            if mkt_ord_id and filled_now < remaining_qty:
+                if (res or {}).get("status") == "OPEN":
+                    self.cancel_zerodha_order(mkt_ord_id)
+                snap2 = self._get_order_snapshot(mkt_ord_id)
+                if snap2:
+                    filled_now = min(snap2["filled_quantity"], remaining_qty)
+                    if snap2["average_price"] > 0:
+                        mkt_px = snap2["average_price"]
+            elif res and res.get("status") == "COMPLETE" and filled_now == 0:
+                filled_now = remaining_qty
 
-        return round(weighted_sum / qty, 2) if qty > 0 else float(fallback_price)
+            if filled_now > 0:
+                weighted_sum += filled_now * mkt_px
+                already_filled += filled_now
+
+            unfilled = max(0, qty - already_filled)
+            if unfilled > 0:
+                self.add_log(f"⚠️ [EXIT SWEEP] {symbol} filled {already_filled}/{qty}; sweeping residual {unfilled} qty with MARKET.")
+                sweep = self.place_zerodha_order(symbol, "BUY", unfilled, order_type="MARKET")
+                sweep_filled = int(sweep.get("filled_quantity", 0) or 0) if sweep else 0
+                sweep_px = float(sweep["filled_price"]) if sweep and sweep.get("filled_price", 0) > 0 else float(fallback_price)
+                if sweep and sweep.get("status") == "COMPLETE" and sweep_filled == 0:
+                    sweep_filled = unfilled
+                if sweep_filled > 0:
+                    weighted_sum += sweep_filled * sweep_px
+                    already_filled += sweep_filled
+
+            if already_filled < qty:
+                still_open = qty - already_filled
+                self.add_log(f"🚨 [EXIT_RESIDUAL_OPEN] {symbol}: {still_open}/{qty} qty STILL OPEN after MARKET sweep!")
+                record_runtime_anomaly("EXIT_RESIDUAL_OPEN", {"symbol": symbol, "qty": qty, "filled": already_filled, "residual": still_open})
+                send_telegram_alert(f"🚨 <b>EXIT RESIDUAL OPEN</b>\nSymbol: <code>{symbol}</code>\nTarget Close: {qty} | Filled: {already_filled}\nResidual Open: {still_open}")
+
+        return round(weighted_sum / already_filled, 2) if already_filled > 0 else float(fallback_price)
 
     def _modify_limit_order_price(self, order_id, price):
         """Modify an open resting LIMIT entry order's price (rounded to 0.05 tick)."""
@@ -745,7 +788,7 @@ class LiveManager:
             'unrealized': 0.0, 'strike': None, 'price': 0.0,
             'best_bid': 0.0, 'best_ask': 0.0, 'entry_time': None,
             'above_entry_threshold': None, 'sl_order_id': None,
-            'entry_order_id': None, 'entry_order_price': 0.0,
+            'entry_order_id': None, 'entry_order_price': 0.0, 'last_order_poll_mono': 0.0,
             'entry_brokerage_pending': True, 'recent_sl_times': [],
             'cooldown_until': None, 'last_sl_exit_time': None,
             'runaway_flip_times': [], 'runaway_hold_until': None,
@@ -898,34 +941,76 @@ class LiveManager:
         self.add_log(f"[ENTRY #{state['entry_count']}] Shorted {entry_lots} Lots of {opt_type} {strike} at {state['entry_price']:.2f} (SL: {state['current_sl']:.2f} | Target: {state['target']:.2f})")
         send_telegram_alert(f"🚀 <b>ENTRY #{state['entry_count']} TRIGGERED</b>\n{opt_type} {strike} Short {entry_lots} Lots @ ₹{state['entry_price']:.2f}\nSL: ₹{state['current_sl']:.2f} | Target: ₹{state['target']:.2f}")
 
+    def _parse_entry_cutoff_time(self):
+        """Parse HH:MM entry cutoff time string; returns None when explicitly blank/disabled."""
+        raw = getattr(self, 'entry_cutoff_time', '14:15')
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            parts = [int(p) for p in str(raw).strip().split(':')]
+            return datetime.time(parts[0], parts[1], parts[2] if len(parts) > 2 else 0)
+        except Exception:
+            return datetime.time(14, 15)
+
+    def _handle_filled_entry_qty(self, opt_type, strike, state, filled_qty, fill_px, current_time):
+        """Activate 1-lot or 2-lot fill, or flatten any odd partial fill immediately."""
+        state['entry_order_id'] = None
+        state['entry_order_price'] = 0.0
+        state['last_order_poll_mono'] = 0.0
+        if filled_qty >= 2 * self.lot_size:
+            self._activate_filled_entry(opt_type, strike, state, fill_px, 2, current_time)
+            return True
+        elif filled_qty == self.lot_size:
+            self._activate_filled_entry(opt_type, strike, state, fill_px, 1, current_time)
+            return True
+        elif filled_qty > 0:
+            self.add_log(f"🚨 [ODD PARTIAL FILL] {opt_type} {strike} filled {filled_qty} qty; flattening to avoid lot mismatch.")
+            record_runtime_anomaly("ODD_PARTIAL_FILL", {"leg": opt_type, "strike": strike, "filled_qty": filled_qty})
+            symbol = self.get_option_symbol(strike, opt_type, current_time)
+            self.place_zerodha_order(symbol, "BUY", filled_qty, order_type="MARKET")
+        return False
+
+    def _finalize_real_resting_snap(self, opt_type, strike, state, snap, fallback_limit, current_time):
+        """Process a terminal/partial order snapshot for a real resting entry order."""
+        if not snap:
+            return False
+        status = snap.get("status")
+        filled_qty = int(snap.get("filled_quantity", 0) or 0)
+        avg_px = float(snap.get("average_price", 0.0) or 0.0)
+        if filled_qty > 0 and status in ("COMPLETE", "CANCELLED", "REJECTED"):
+            fill_px = avg_px if avg_px > 0 else float(fallback_limit or 0.0)
+            self._handle_filled_entry_qty(opt_type, strike, state, filled_qty, fill_px, current_time)
+            return True
+        if status in ("CANCELLED", "REJECTED"):
+            state['entry_order_id'] = None
+            state['entry_order_price'] = 0.0
+            state['last_order_poll_mono'] = 0.0
+            return True
+        return False
+
     def _cancel_resting_entry(self, opt_type, strike, state, current_time):
         """Cancel an open resting LIMIT SELL order (simulated or real), or activate if already filled on Zerodha."""
         ord_id = state.get('entry_order_id')
         if not ord_id:
             state['entry_order_id'] = None
             state['entry_order_price'] = 0.0
+            state['last_order_poll_mono'] = 0.0
             return False
         if str(ord_id).startswith("SIM-") or self.mode != "LIVE_REAL" or not self.kite:
             state['entry_order_id'] = None
             state['entry_order_price'] = 0.0
+            state['last_order_poll_mono'] = 0.0
             return False
 
         self.cancel_zerodha_order(ord_id)
         snap = self._get_order_snapshot(ord_id)
+        fallback = round(state['day_high'] * (1.0 - self.entry_discount), 2)
+        if snap and snap["filled_quantity"] > 0:
+            fill_px = snap["average_price"] if snap["average_price"] > 0 else fallback
+            return self._handle_filled_entry_qty(opt_type, strike, state, snap["filled_quantity"], fill_px, current_time)
         state['entry_order_id'] = None
         state['entry_order_price'] = 0.0
-        if snap and snap["filled_quantity"] > 0:
-            fill_px = snap["average_price"] if snap["average_price"] > 0 else round(state['day_high'] * (1.0 - self.entry_discount), 2)
-            filled_qty = snap["filled_quantity"]
-            if filled_qty >= 2 * self.lot_size:
-                self._activate_filled_entry(opt_type, strike, state, fill_px, 2, current_time)
-                return True
-            elif filled_qty == self.lot_size:
-                self._activate_filled_entry(opt_type, strike, state, fill_px, 1, current_time)
-                return True
-            else:
-                symbol = self.get_option_symbol(strike, opt_type, current_time)
-                self.place_zerodha_order(symbol, "BUY", filled_qty, order_type="MARKET")
+        state['last_order_poll_mono'] = 0.0
         return False
 
     def _sync_active_sl_orders(self, current_time):
@@ -1044,19 +1129,24 @@ class LiveManager:
         """
         if getattr(self, 'kite', None) is None:
             return None
-        now = time.time()
-        if getattr(self, 'cached_nfo_instruments', None) is not None and (now - getattr(self, 'cached_nfo_instruments_time', 0.0)) < 14400:
-            return self.cached_nfo_instruments
-        try:
-            insts = self.kite.instruments('NFO')
-            nifty_insts = [i for i in insts if i.get('name') == 'NIFTY']
-            if nifty_insts:
-                self.cached_nfo_instruments = nifty_insts
-                self.cached_nfo_instruments_time = now
+        lock = getattr(self, '_instruments_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._instruments_lock = lock
+        with lock:
+            now = time.time()
+            if getattr(self, 'cached_nfo_instruments', None) is not None and (now - getattr(self, 'cached_nfo_instruments_time', 0.0)) < 14400:
                 return self.cached_nfo_instruments
-        except Exception as e:
-            self.add_log(f"⚠️ Error fetching Zerodha NFO instruments: {e}")
-        return getattr(self, 'cached_nfo_instruments', None)
+            try:
+                insts = self.kite.instruments('NFO')
+                nifty_insts = [i for i in insts if i.get('name') == 'NIFTY']
+                if nifty_insts:
+                    self.cached_nfo_instruments = nifty_insts
+                    self.cached_nfo_instruments_time = now
+                    return self.cached_nfo_instruments
+            except Exception as e:
+                self.add_log(f"⚠️ Error fetching Zerodha NFO instruments: {e}")
+            return getattr(self, 'cached_nfo_instruments', None)
 
     def get_nearest_nifty_expiry(self, current_date):
         if hasattr(current_date, 'date'):
@@ -1531,6 +1621,7 @@ class LiveManager:
                 
         try:
             self.kite.profile()
+            self._ensure_nfo_instruments()
             exp = self.get_nearest_nifty_expiry(current_time)
             if not exp:
                 self.add_log("🔴 [Pre-Flight Fail] Could not resolve nearest Nifty expiry!")
@@ -1976,9 +2067,11 @@ class LiveManager:
             self.realistic_paper_charges = bool(config.get('realistic_paper_charges', True))
             self.daily_loss_limit_pct = float(config.get('daily_loss_limit_pct', 6.0)) / 100.0
             self.resting_limit_entries = bool(config.get('resting_limit_entries', True))
+            self.entry_cutoff_time = str(config.get('entry_cutoff_time', '14:15') or '').strip()
             self.last_peak_reconcile_time = 0.0
             self.last_sl_sync_time = 0.0
             self._strikes_selected_utc = None
+            self._sync_in_progress = False
             self.circuit_breaker_tripped = False
             # Determine if Zerodha is configured
             api_key = config.get('kite_api_key', '')
@@ -2091,6 +2184,7 @@ class LiveManager:
         if current_time.time() < datetime.time(9, 30):
             self.add_log("Current time is before 09:30 AM. Ticks will be processed in real-time. Strike selection will occur at 09:30 AM.")
             return
+        self._sync_in_progress = True
         try:
             target_date_str = current_time.strftime('%Y-%m-%d') if hasattr(current_time, 'strftime') else str(current_time)[:10]
             saved_state = load_live_state()
@@ -2102,6 +2196,7 @@ class LiveManager:
                 ce_strike = int(saved_ce_k)
                 self.strategy_state.setdefault('PE', self._new_leg_state())['strike'] = pe_strike
                 self.strategy_state.setdefault('CE', self._new_leg_state())['strike'] = ce_strike
+                self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
                 self.add_log(f"[Sync] Restored 09:30 Strikes from live_state.json: PE {pe_strike} | CE {ce_strike}")
             else:
                 df = yf.download(tickers=self.symbol, period='1d', interval='1m')
@@ -2141,6 +2236,7 @@ class LiveManager:
                 
                 self.strategy_state['PE']['strike'] = pe_strike
                 self.strategy_state['CE']['strike'] = ce_strike
+                self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
                 self.add_log(f"Strikes Selected at 09:30 AM close ({spot_930:.2f}): PE {pe_strike} | CE {ce_strike}")
             
             modes = []
@@ -2473,6 +2569,8 @@ class LiveManager:
             self.add_log(f"Synchronization complete. PE Strike: {pe_strike} (Day High: {self.strategy_state['PE']['day_high']:.2f}, Pos: {self.strategy_state['PE']['position']}) | CE Strike: {ce_strike} (Day High: {self.strategy_state['CE']['day_high']:.2f}, Pos: {self.strategy_state['CE']['position']})")
         except Exception as e:
             self.add_log(f"Error during synchronization: {str(e)}")
+        finally:
+            self._sync_in_progress = False
 
     def _normalize_dt_tz(self, dt_val, ref_dt):
         if isinstance(dt_val, str):
@@ -2604,6 +2702,12 @@ class LiveManager:
                     self._cancel_resting_entry(opt_type, strike, state, current_time)
                 return
 
+            cutoff_t = self._parse_entry_cutoff_time()
+            if cutoff_t is not None and t_time >= cutoff_t:
+                if state.get('entry_order_id'):
+                    self._cancel_resting_entry(opt_type, strike, state, current_time)
+                return
+
             # Dynamic Runaway Premium Shield & Reversion Unlock (live LTP only + oscillation protection)
             if self._evaluate_runaway_shield(opt_type, strike, state, o_price, current_time):
                 if state.get('entry_order_id'):
@@ -2658,25 +2762,20 @@ class LiveManager:
                 if is_resting_real and state.get('above_entry_threshold', False) and desired_limit > 0 and o_price > 0:
                     existing_id = state.get('entry_order_id')
                     if existing_id:
-                        snap = self._get_order_snapshot(existing_id)
-                        if snap and snap["status"] == "COMPLETE" and snap["filled_quantity"] > 0:
-                            fill_px = snap["average_price"] if snap["average_price"] > 0 else desired_limit
-                            lots = 1 if snap["filled_quantity"] == self.lot_size else 2
-                            self._activate_filled_entry(opt_type, strike, state, fill_px, lots, current_time)
-                            return
-                        elif snap and snap["status"] in ("CANCELLED", "REJECTED"):
-                            state['entry_order_id'] = None
-                            state['entry_order_price'] = 0.0
-                        elif abs(desired_limit - state.get('entry_order_price', 0.0)) >= 0.05:
+                        if abs(desired_limit - state.get('entry_order_price', 0.0)) >= 0.05:
                             if self._modify_limit_order_price(existing_id, desired_limit):
                                 state['entry_order_price'] = desired_limit
-                            else:
-                                post_snap = self._get_order_snapshot(existing_id)
-                                if post_snap and post_snap["status"] == "COMPLETE" and post_snap["filled_quantity"] > 0:
-                                    fill_px = post_snap["average_price"] if post_snap["average_price"] > 0 else desired_limit
-                                    lots = 1 if post_snap["filled_quantity"] == self.lot_size else 2
-                                    self._activate_filled_entry(opt_type, strike, state, fill_px, lots, current_time)
-                                    return
+                                return
+                            state['last_order_poll_mono'] = time.monotonic()
+                            post_snap = self._get_order_snapshot(existing_id)
+                            self._finalize_real_resting_snap(opt_type, strike, state, post_snap, desired_limit, current_time)
+                            return
+                        now_m = time.monotonic()
+                        poll_interval = 0.5 if o_price <= (state.get('entry_order_price', 0.0) + 0.50) else 2.0
+                        if (now_m - float(state.get('last_order_poll_mono', 0.0) or 0.0)) >= poll_interval:
+                            state['last_order_poll_mono'] = now_m
+                            snap = self._get_order_snapshot(existing_id)
+                            self._finalize_real_resting_snap(opt_type, strike, state, snap, desired_limit, current_time)
                         return
                     elif o_price > target_entry:
                         if self._check_entry_margin_ok(opt_type, 2, current_time):
@@ -2685,6 +2784,7 @@ class LiveManager:
                             if res and res.get("order_id"):
                                 state['entry_order_id'] = res["order_id"]
                                 state['entry_order_price'] = desired_limit
+                                state['last_order_poll_mono'] = 0.0
                                 self.add_log(f"📌 [RESTING LIMIT ARMED] {opt_type} {strike} LIMIT SELL 2 Lots @ ₹{desired_limit:.2f} (Order {res['order_id']})")
                         return
 
@@ -2729,14 +2829,9 @@ class LiveManager:
                         if filled_px > 0:
                             entry_fill_price = round_to_tick(filled_px)
                         if outcome == "PARTIAL":
-                            if filled_qty == self.lot_size:
-                                entry_lots = 1
-                                self.add_log(f"⚠️ [PARTIAL ENTRY] {opt_type} {strike} filled 1 lot ({filled_qty} qty) @ ₹{entry_fill_price:.2f}. Tracking SHORT_1_LOT.")
-                            else:
-                                self.add_log(f"🚨 [ODD PARTIAL FILL] {opt_type} {strike} filled {filled_qty} qty; flattening to avoid lot mismatch.")
-                                self.place_zerodha_order(symbol, "BUY", filled_qty, order_type="MARKET")
-                                return
-                            
+                            self._handle_filled_entry_qty(opt_type, strike, state, filled_qty, entry_fill_price, current_time)
+                            return
+
                     self._activate_filled_entry(opt_type, strike, state, entry_fill_price, entry_lots, current_time)
                     
         elif state['position'] == 'SHORT_2_LOTS':
@@ -2990,11 +3085,42 @@ class LiveManager:
                     return
                 print(f"Zerodha WebSocket notice: {code} - {reason}")
                 
+            def on_order_update(sock, data):
+                if _is_stale(sock) or not isinstance(data, dict):
+                    return
+                order_id = str(data.get("order_id", "") or "")
+                if not order_id:
+                    return
+                with self.lock:
+                    if _is_stale(sock):
+                        return
+                    status = data.get("status")
+                    filled_qty = int(data.get("filled_quantity", 0) or 0)
+                    avg_px = float(data.get("average_price", 0.0) or 0.0)
+                    current_time = self.get_current_time()
+                    for opt_type in ('PE', 'CE'):
+                        state = self.strategy_state.get(opt_type, {})
+                        strike = state.get('strike')
+                        if not strike:
+                            continue
+                        if state.get('entry_order_id') and str(state.get('entry_order_id')) == order_id and state.get('position') is None:
+                            snap = {"status": status, "filled_quantity": filled_qty, "average_price": avg_px}
+                            self._finalize_real_resting_snap(opt_type, strike, state, snap, state.get('entry_order_price', 0.0), current_time)
+                            break
+                        elif state.get('sl_order_id') and str(state.get('sl_order_id')) == order_id and state.get('position') is not None:
+                            req_qty = self.lot_size * (2 if state.get('position') == 'SHORT_2_LOTS' else 1)
+                            if status == "COMPLETE" and filled_qty >= req_qty:
+                                fill_px = avg_px if avg_px > 0 else state.get('current_sl', 0.0)
+                                self.add_log(f"⚡ [WS ORDER UPDATE] Instant exchange SL fill for {opt_type} {strike} @ ₹{fill_px:.2f}.")
+                                self._finalize_sl_exit(opt_type, strike, state, fill_px, current_time)
+                            break
+
             ws.on_ticks = on_ticks
             ws.on_connect = on_connect
             ws.on_close = on_close
             ws.on_reconnect = on_reconnect
             ws.on_error = on_error
+            ws.on_order_update = on_order_update
             
             # Start in a separate daemon thread
             ws.connect(threaded=True)
@@ -3620,7 +3746,7 @@ class AutoPilotScheduler:
                             # 1. Invariant Watchdog: 20s startup grace after 09:30 AM IST so strike selection + WS handshake finish cleanly
                             strikes_ready = (self.live_manager.strategy_state.get('PE', {}).get('strike') is not None
                                              or self.live_manager.strategy_state.get('CE', {}).get('strike') is not None)
-                            if current_time >= datetime.time(9, 30, 20) and strikes_ready and self.live_manager.mode in ["LIVE", "LIVE_REAL"]:
+                            if current_time >= datetime.time(9, 30, 20) and strikes_ready and not getattr(self.live_manager, '_sync_in_progress', False) and self.live_manager.mode in ["LIVE", "LIVE_REAL"]:
                                 st_type = self.live_manager.strategy_type
                                 check_legs = []
                                 if st_type in ['PE_SELL', 'BOTH']:

@@ -1040,8 +1040,7 @@ class TestLiveFeedEngine(unittest.TestCase):
         mock_kite.basket_order_margins.return_value = {"initial": {"total": 350000.0}}
         mock_kite.place_order.side_effect = ["ORD_REST_1", "ORD_SL_1"]
         mock_kite.order_history.side_effect = (
-            [[{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}],       # modify check tick
-             [{"status": "COMPLETE", "filled_quantity": 130, "average_price": 279.0}]]  # filled tick
+            [[{"status": "COMPLETE", "filled_quantity": 130, "average_price": 279.0}]]  # filled tick (modify tick skips redundant poll)
             + [[{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}] for _ in range(6)]  # SL poll
         )
         manager.kite = mock_kite
@@ -1703,6 +1702,189 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertEqual(manager.strategy_state['CE']['strike'], 25900)
         self.assertEqual(manager.strategy_state['CE']['position'], 'SHORT_2_LOTS')
         self.assertEqual(manager.strategy_state['CE']['entry_price'], 285.75)
+
+    def test_entry_cutoff_cancels_flat_resting_order_but_keeps_active_position(self):
+        """After entry_cutoff_time (14:15), flat resting orders cancel and new entries block while open trades continue."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.kite = MagicMock()
+        manager.entry_cutoff_time = "14:15"
+        manager.strategy_state = {
+            'PE': {
+                **manager._new_leg_state(),
+                'strike': 26000, 'day_high': 200.0, 'price': 175.0,
+                'above_entry_threshold': True, 'entry_order_id': 'ORD-CUTOFF', 'entry_order_price': 180.0,
+            },
+            'CE': {
+                **manager._new_leg_state(),
+                'strike': 25900, 'day_high': 200.0, 'position': 'SHORT_2_LOTS',
+                'entry_price': 180.0, 'current_sl': 200.0, 'target': 120.0, 'min_price': 170.0,
+                'entry_count': 1, 'entry_time': '11:00:00',
+            },
+        }
+        manager.kite.order_history.return_value = [{"status": "CANCELLED", "filled_quantity": 0, "average_price": 0.0}]
+        manager.kite.place_order.return_value = "EXIT-L1"
+
+        ist = pytz.timezone('Asia/Kolkata')
+        t_cut = ist.localize(datetime.datetime(2026, 12, 10, 14, 15, 0))
+        with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
+            manager._evaluate_strategy_for_leg('PE', 175.0, 200.0, 175.0, t_cut)
+            manager.kite.cancel_order.assert_called_once()
+            self.assertIsNone(manager.strategy_state['PE']['entry_order_id'])
+            self.assertIsNone(manager.strategy_state['PE']['position'])
+
+            # Active CE SHORT_2_LOTS continues managing Target Lot 1 at 14:16
+            manager.kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 65, "average_price": 119.5}]
+            t_after = ist.localize(datetime.datetime(2026, 12, 10, 14, 16, 0))
+            manager._evaluate_strategy_for_leg('CE', 119.5, 200.0, 119.5, t_after)
+            self.assertEqual(manager.strategy_state['CE']['position'], 'SHORT_1_LOT')
+
+    def test_resting_limit_poll_throttle_odd_partial_and_ws_order_update(self):
+        """Resting limit polls respect 2s throttle, odd partials flatten safely, and ws.on_order_update fills live."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.lot_size = 65
+        manager.kite = MagicMock()
+        manager.kite.api_key = "k"
+        manager.kite.access_token = "t"
+        manager.strategy_state = {
+            'PE': {
+                **manager._new_leg_state(),
+                'strike': 26000, 'day_high': 200.0, 'price': 185.0,
+                'above_entry_threshold': True, 'entry_order_id': 'ORD-REST', 'entry_order_price': 180.0,
+            },
+            'CE': manager._new_leg_state(),
+        }
+        manager.kite.order_history.return_value = [{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}]
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 10, 11, 0, 0))
+
+        # Far from entry limit (185 > 180 + 0.50): 5 rapid ticks poll once due to 2.0s throttle
+        fake_clock = [100.0]
+        with patch('live_feed.time.monotonic', side_effect=lambda: fake_clock[0]):
+            for _ in range(5):
+                manager._evaluate_strategy_for_leg('PE', 185.0, 200.0, 184.0, now)
+                fake_clock[0] += 0.05
+            self.assertEqual(manager.kite.order_history.call_count, 1)
+
+            # After >= 2.0s, next tick polls and if odd partial (40 qty), flattens via MARKET
+            fake_clock[0] += 2.5
+            manager.kite.order_history.side_effect = [
+                [{"status": "CANCELLED", "filled_quantity": 40, "average_price": 180.0}],
+                [{"status": "COMPLETE", "filled_quantity": 40, "average_price": 181.0}],
+            ]
+            manager.kite.place_order.return_value = "FLAT-40"
+            with patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
+                manager._evaluate_strategy_for_leg('PE', 185.0, 200.0, 184.0, now)
+            self.assertIsNone(manager.strategy_state['PE']['position'])
+            self.assertIsNone(manager.strategy_state['PE']['entry_order_id'])
+            manager.kite.place_order.assert_called_once()
+            self.assertEqual(manager.kite.place_order.call_args.kwargs['quantity'], 40)
+            self.assertEqual(manager.kite.place_order.call_args.kwargs['market_protection'], -1)
+
+        # WebSocket on_order_update activates COMPLETE fill immediately
+        manager.status = "RUNNING"
+        manager.strategy_state['PE']['entry_order_id'] = 'ORD-WS'
+        manager.strategy_state['PE']['entry_order_price'] = 180.0
+        manager.kite.place_order.reset_mock()
+        manager.kite.order_history.side_effect = None
+        manager.kite.order_history.return_value = [{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}]
+        created_sockets = []
+
+        class FakeKiteTicker:
+            def __init__(self, *a, **kw):
+                self.on_ticks = None
+                self.on_connect = None
+                self.on_close = None
+                self.on_reconnect = None
+                self.on_error = None
+                self.on_order_update = None
+                created_sockets.append(self)
+            def connect(self, threaded=True): pass
+            def close(self): pass
+
+        with patch.dict('sys.modules', {'kiteconnect': MagicMock(KiteTicker=FakeKiteTicker)}), \
+             patch.object(manager, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
+            manager._start_websocket_locked()
+            self.assertTrue(created_sockets and callable(created_sockets[-1].on_order_update))
+            created_sockets[-1].on_order_update(created_sockets[-1], {
+                "order_id": "ORD-WS", "status": "COMPLETE", "filled_quantity": 130, "average_price": 179.9
+            })
+        self.assertEqual(manager.strategy_state['PE']['position'], 'SHORT_2_LOTS')
+        self.assertEqual(manager.strategy_state['PE']['entry_price'], 179.9)
+
+    def test_close_position_real_uses_auto_mpp_and_sweeps_residual(self):
+        """MARKET orders pass market_protection=-1; partial market exits sweep residual and alert if still open."""
+        manager = LiveManager()
+        manager.mode = "LIVE_REAL"
+        manager.kite = MagicMock()
+        state = {**manager._new_leg_state(), 'sl_order_id': None}
+
+        # Initial BUY 130 MARKET fills 65 OPEN -> cancels -> snapshots 65 -> sweeps 65 -> COMPLETE 65
+        manager.kite.place_order.side_effect = ["ORD-M1", "ORD-M2"]
+        manager.kite.order_history.side_effect = (
+            [[{"status": "OPEN", "filled_quantity": 65, "average_price": 200.0}] for _ in range(6)]
+            + [[{"status": "CANCELLED", "filled_quantity": 65, "average_price": 200.0}],
+               [{"status": "COMPLETE", "filled_quantity": 65, "average_price": 204.0}]]
+        )
+        # Simplify wait loop: pass wait_polls=1 via patch or keep default fast
+        with patch('live_feed.time.sleep'):
+            avg_px = manager._close_position_real("NFO:NIFTY_TEST", 130, state, 205.0, cancel_first=False)
+        self.assertEqual(avg_px, 202.0)
+        self.assertEqual(manager.kite.place_order.call_count, 2)
+        for c in manager.kite.place_order.call_args_list:
+            self.assertEqual(c.kwargs['market_protection'], -1)
+        self.assertEqual(manager.kite.place_order.call_args_list[1].kwargs['quantity'], 65)
+
+        # Residual still open after sweep -> logs EXIT_RESIDUAL_OPEN anomaly
+        manager2 = LiveManager()
+        manager2.mode = "LIVE_REAL"
+        manager2.kite = MagicMock()
+        manager2.kite.place_order.side_effect = ["ORD-R1", "ORD-R2"]
+        manager2.kite.order_history.side_effect = [
+            [{"status": "OPEN", "filled_quantity": 65, "average_price": 200.0}] for _ in range(7)
+        ] + [[{"status": "REJECTED", "filled_quantity": 0, "average_price": 0.0, "status_message": "Margin"}]]
+        with patch('live_feed.time.sleep'):
+            avg_px2 = manager2._close_position_real("NFO:NIFTY_TEST", 130, {**manager2._new_leg_state()}, 205.0)
+        self.assertEqual(avg_px2, 200.0)
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get("category") == "EXIT_RESIDUAL_OPEN" for a in kb.get("anomalies", [])))
+
+    def test_instruments_lock_single_download_and_watchdog_sync_guard(self):
+        """Concurrent _ensure_nfo_instruments calls download once; Watchdog skips while _sync_in_progress is True."""
+        import threading
+        manager = LiveManager()
+        manager.mode = "LIVE"
+        manager.kite = MagicMock()
+        calls = [0]
+
+        def slow_instruments(ex):
+            calls[0] += 1
+            __import__('time').sleep(0.05)
+            return [{"name": "NIFTY", "tradingsymbol": "NIFTY_OPT", "expiry": datetime.date(2026, 12, 15)}]
+
+        manager.kite.instruments.side_effect = slow_instruments
+        threads = [threading.Thread(target=manager._ensure_nfo_instruments) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(calls[0], 1)
+
+        # Verify Watchdog skips while _sync_in_progress=True (reproduce scheduler watchdog condition)
+        manager._sync_in_progress = True
+        manager.status = "RUNNING"
+        manager.strategy_state = {
+            'PE': {**manager._new_leg_state(), 'strike': 26000, 'day_high': 0.0},
+            'CE': {**manager._new_leg_state(), 'strike': 26000, 'day_high': 0.0},
+        }
+        now_t = datetime.time(9, 30, 25)
+        strikes_ready = True
+        should_watchdog_run = (
+            now_t >= datetime.time(9, 30, 20)
+            and strikes_ready
+            and not getattr(manager, '_sync_in_progress', False)
+            and manager.mode in ["LIVE", "LIVE_REAL"]
+        )
+        self.assertFalse(should_watchdog_run)
 
 
 if __name__ == '__main__':

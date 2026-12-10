@@ -95,6 +95,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 tags.push(`${config.post_sl_cooldown_seconds ?? 20}s Guard`);
                 if (config.resting_limit_entries !== false) tags.push('Resting Limit');
                 if (config.realistic_paper_charges !== false) tags.push('Zerodha Charges');
+                if (config.entry_cutoff_time !== '') tags.push(`${config.entry_cutoff_time || '14:15'} Cutoff`);
                 rulesPill.textContent = `Active Guardrails: ${tags.join(' | ')}`;
             }
         } catch (error) {

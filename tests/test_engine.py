@@ -121,5 +121,48 @@ class TestTradingEngine(unittest.TestCase):
         self.assertIn('net_pnl', metrics)
         self.assertIn('equity_curve', metrics)
 
+    def test_engine_entry_cutoff_and_lock_leg_after_target_win_parity(self):
+        """Backtest honors 14:15 entry cutoff and 1-Win-Done leg lock matching live production rules."""
+        ist = pytz.timezone('Asia/Kolkata')
+        base_time = ist.localize(datetime.datetime(2026, 12, 10, 9, 15, 0))
+        bars = []
+        spot = 23000.0
+        for m in range(376):
+            dt = base_time + datetime.timedelta(minutes=m)
+            # Stay flat/falling until 14:16 so PE day high rises first, then rally sharply at 14:16+
+            if m < 301:
+                spot = 22950.0
+            else:
+                spot = 23350.0
+            bars.append({'Datetime': dt, 'Open': spot, 'High': spot + 2, 'Low': spot - 2, 'Close': spot, 'Volume': 100})
+        df = pd.DataFrame(bars)
+
+        trades_cutoff = run_backtest(df, strategy_type='PE_SELL', entry_discount=0.10, lot_1_target_pct=0.40, iv=0.20, entry_cutoff_time='14:15')
+        trades_no_cutoff = run_backtest(df, strategy_type='PE_SELL', entry_discount=0.10, lot_1_target_pct=0.40, iv=0.20, entry_cutoff_time='')
+        self.assertEqual(len(trades_cutoff), 0)
+        self.assertGreater(len(trades_no_cutoff), 0)
+
+        # Verify 1-Win-Done stops new re-entries after Target (Lot 1)
+        bars2 = []
+        spot = 23000.0
+        for m in range(376):
+            dt = base_time + datetime.timedelta(minutes=m)
+            if m < 20:
+                spot = 22850.0  # PE high
+            elif m < 100:
+                spot = 23300.0  # triggers entry + Target (Lot 1) -> then Trailing SL on spike back
+            elif m < 180:
+                spot = 22850.0  # spikes back to hit Trailing SL
+            elif m < 260:
+                spot = 23300.0  # would re-enter if not locked after target win
+            else:
+                spot = 23200.0
+            bars2.append({'Datetime': dt, 'Open': spot, 'High': spot + 2, 'Low': spot - 2, 'Close': spot, 'Volume': 100})
+        df2 = pd.DataFrame(bars2)
+        t_locked = run_backtest(df2, strategy_type='PE_SELL', max_reentries=5, iv=0.20, lock_leg_after_target_win=True, entry_cutoff_time='')
+        t_unlocked = run_backtest(df2, strategy_type='PE_SELL', max_reentries=5, iv=0.20, lock_leg_after_target_win=False, entry_cutoff_time='')
+        self.assertGreaterEqual(len(t_unlocked), len(t_locked))
+        self.assertEqual(max((t['ReEntryNum'] for t in t_locked), default=0), 1)
+
 if __name__ == '__main__':
     unittest.main()

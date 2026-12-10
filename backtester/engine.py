@@ -235,7 +235,9 @@ def get_trailed_sl(min_price, X):
 def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_ce=-100,
                  entry_discount=0.10, lot_1_target_pct=0.40, max_reentries=5,
                  lot_size=75, iv=0.15, r=0.07, slippage_pts=0.0, brokerage_per_order=0.0,
-                 runaway_block_pct=0.0, runaway_unlock=False, max_consec_sl=0):
+                 runaway_block_pct=0.0, runaway_unlock=False, max_consec_sl=0,
+                 lock_leg_after_target_win=True, post_sl_cooldown_seconds=20,
+                 entry_cutoff_time='14:15'):
     """
     Runs the intraday options selling strategy backtest.
     df: 1-minute OHLCV spot dataframe.
@@ -249,6 +251,13 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
         modes.append('CE')
         
     trades = []
+    cutoff_t = None
+    if entry_cutoff_time:
+        try:
+            parts = [int(p) for p in str(entry_cutoff_time).strip().split(':')]
+            cutoff_t = datetime.time(parts[0], parts[1], parts[2] if len(parts) > 2 else 0)
+        except Exception:
+            cutoff_t = datetime.time(14, 15)
     
     # Group by date (using local IST date)
     df['Date'] = df['Datetime'].dt.date
@@ -312,11 +321,13 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
             runaway_blocked = False
             consec_sl = 0
             trend_frozen = False
+            target_win_locked = False
             entry_count = 0
             position = None  # None, 'SHORT_2_LOTS', 'SHORT_1_LOT'
             above_entry_threshold = None
             recent_sl_times = []
             cooldown_until = None
+            last_sl_exit_time = None
             
             # Trading stats for this contract today
             entry_price = 0.0
@@ -382,8 +393,13 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                 
                 # 3. Position Logic
                 if position is None:
-                    if trend_frozen:
+                    if trend_frozen or (lock_leg_after_target_win and target_win_locked):
                         continue
+                    if cutoff_t is not None and dt.time() >= cutoff_t:
+                        continue
+                    if post_sl_cooldown_seconds > 0 and last_sl_exit_time is not None:
+                        if (dt - last_sl_exit_time).total_seconds() < post_sl_cooldown_seconds:
+                            continue
 
                     # Check Cooldown Circuit Breaker
                     if cooldown_until is not None:
@@ -473,6 +489,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         day_high = max(day_high, o_high)
                         position = None
                         above_entry_threshold = None
+                        last_sl_exit_time = dt
                         consec_sl += 1
                         if max_consec_sl > 0 and consec_sl >= max_consec_sl:
                             trend_frozen = True
@@ -505,6 +522,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         day_high = max(day_high, o_high)
                         position = None
                         above_entry_threshold = None
+                        last_sl_exit_time = dt
                         consec_sl += 1
                         if max_consec_sl > 0 and consec_sl >= max_consec_sl:
                             trend_frozen = True
@@ -533,6 +551,8 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         # Reset consecutive losses on profit target hit
                         consec_sl = 0
                         recent_sl_times = []
+                        if lock_leg_after_target_win:
+                            target_win_locked = True
                         
                         # Move to 1 lot state and trail SL
                         position = 'SHORT_1_LOT'
@@ -566,6 +586,7 @@ def run_backtest(df, strategy_type='BOTH', strike_offset_pe=100, strike_offset_c
                         day_high = max(day_high, o_high)
                         position = None
                         above_entry_threshold = None
+                        last_sl_exit_time = dt
                         
     return trades
 

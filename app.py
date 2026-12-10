@@ -365,6 +365,8 @@ def api_live_config():
             for bool_key in ['enable_2sl_trend_freeze', 'lock_leg_after_target_win', 'realistic_paper_charges', 'resting_limit_entries', 'runaway_unlock_on_reversion']:
                 if bool_key in data:
                     config[bool_key] = bool(data[bool_key])
+            if 'entry_cutoff_time' in data:
+                config['entry_cutoff_time'] = str(data['entry_cutoff_time'] or '').strip()
             if 'kite_api_key' in data:
                 config['kite_api_key'] = str(data['kite_api_key'])
             if 'kite_user_id' in data:
@@ -410,6 +412,8 @@ def api_live_config():
                     live_manager.realistic_paper_charges = bool(data['realistic_paper_charges'])
                 if 'resting_limit_entries' in data:
                     live_manager.resting_limit_entries = bool(data['resting_limit_entries'])
+                if 'entry_cutoff_time' in data:
+                    live_manager.entry_cutoff_time = config['entry_cutoff_time']
             
             return jsonify({'status': 'success', 'config': _mask_config_secrets(config)})
     except Exception as e:

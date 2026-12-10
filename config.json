@@ -19,5 +19,6 @@
   "realistic_paper_sl_fill": true,
   "realistic_paper_charges": true,
   "daily_loss_limit_pct": 6.0,
-  "resting_limit_entries": true
+  "resting_limit_entries": true,
+  "entry_cutoff_time": "14:15"
 }
