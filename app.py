@@ -630,12 +630,22 @@ def api_live_trades():
         date_filter = (request.args.get('date') or '').strip()
         if date_filter:
             trades = [t for t in trades if str(t.get('date', '')) == date_filter]
+        offset_raw = request.args.get('offset')
+        if offset_raw is not None and str(offset_raw).strip() != '':
+            try:
+                offset_n = int(offset_raw)
+                if offset_n < 0:
+                    raise ValueError('negative offset')
+                trades = trades[offset_n:]
+            except ValueError:
+                return jsonify({'error': 'Invalid offset parameter.'}), 400
         limit_raw = request.args.get('limit')
         if limit_raw is not None and str(limit_raw).strip() != '':
             try:
                 limit_n = int(limit_raw)
-                if limit_n >= 0:
-                    trades = trades[-limit_n:] if limit_n > 0 else []
+                if limit_n < 0:
+                    raise ValueError('negative limit')
+                trades = trades[-limit_n:] if limit_n > 0 else []
             except ValueError:
                 return jsonify({'error': 'Invalid limit parameter.'}), 400
         return jsonify(trades)

@@ -135,12 +135,16 @@ class TestAppRoutes(unittest.TestCase):
             self.assertTrue(payload['expiry'])
             self.assertAlmostEqual(payload['account']['net_realized_pnl'], 8365.18, places=2)
 
-            # Check /api/live/trades ?date and ?limit filtering
+            # Check /api/live/trades ?date, ?offset, and ?limit filtering
             t_filtered = self.client.get(f'/api/live/trades?date={today_str}&limit=1', headers=self.auth_hdr)
             self.assertEqual(t_filtered.status_code, 200)
             rows = t_filtered.get_json()
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]['date'], today_str)
+
+            t_offset = self.client.get('/api/live/trades?offset=1&limit=1', headers=self.auth_hdr)
+            self.assertEqual(t_offset.status_code, 200)
+            self.assertEqual(len(t_offset.get_json()), 1)
 
             t_bad = self.client.get('/api/live/trades?limit=abc', headers=self.auth_hdr)
             self.assertEqual(t_bad.status_code, 400)
