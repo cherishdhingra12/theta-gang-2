@@ -22,4 +22,5 @@
 - [x] Add HTTPS reverse proxy template (`deploy/Caddyfile`), bind Nginx to `127.0.0.1:8001` (`deploy/nginx-nifty-dashboard.conf`) for SSH tunnel access, and step-by-step rollout checklist (`deploy/PHASE3_ROLLOUT.md`).
 - [x] Deploy Phase 1 code to Oracle VPS (`140.238.241.115`) and apply `127.0.0.1:8001` Nginx bind with HttpOnly session cookies & CSRF protection.
 - [x] Complete final `LIVE_REAL` execution, backtester/playback `65x` charge parity, `min_day_high=90.0` floor, slippage/health EOD telemetry, and `/live` + `/` guardrail UI exposure (`85/85` tests).
-- [ ] Complete remaining `8` of `10` clean `1:1` Virtual `LIVE` parity sessions (`2/10` done: `2026-12-09`, `2026-12-10`), run `1`-lot `LIVE_REAL` smoke session with funded capital (`₹4.25L–₹4.50L` for `PE_SELL` or `₹6.00L–₹6.50L` for `BOTH`), then begin full `LIVE_REAL` burn-in.
+- [x] Complete Part 1 audit remediation & self-healing fixes (`_sync_session` fallback, `1-vs-2` lot drift heal, `2027` holiday table + custom overlay + alert, `09:30` initial quote sync, net-PnL metrics, `/paper` guardrails, lazy Playwright import, `90/90` tests).
+- [ ] Complete remaining `6` of `10` clean `1:1` Virtual `LIVE` parity sessions (`4/10` done: `2026-12-09..14`), execute Part 2 (`Stage A -> B -> C`) with funded `1`-lot `LIVE_REAL` smoke test, then begin full `LIVE_REAL` burn-in.

@@ -7,9 +7,9 @@ import time
 import pytz
 
 try:
-    from nse_holidays import get_market_day_status
+    from nse_holidays import get_market_day_status, get_holiday_calendar_status
 except ImportError:
-    from live_bot.nse_holidays import get_market_day_status
+    from live_bot.nse_holidays import get_market_day_status, get_holiday_calendar_status
 
 
 def _lf():
@@ -30,6 +30,7 @@ class AutoPilotScheduler:
         self._last_mem_check_mono = 0.0
         self._last_low_mem_alert_mono = 0.0
         self._last_broker_drift_mono = 0.0
+        self._last_holiday_cov_warn_date = None
 
     def start(self):
         if not self.running:
@@ -84,6 +85,16 @@ class AutoPilotScheduler:
                 if self.last_checked_date != current_date:
                     self.manually_stopped_today = False
                     self.last_checked_date = current_date
+                    if self._last_holiday_cov_warn_date is None or (current_date - self._last_holiday_cov_warn_date).days >= 7:
+                        cov = get_holiday_calendar_status(now)
+                        if cov.get("warnings"):
+                            self._last_holiday_cov_warn_date = current_date
+                            warn_txt = " | ".join(cov["warnings"])
+                            self.live_manager.add_log(f"⚠️ [HOLIDAY CALENDAR CHECK] {warn_txt}")
+                            if lf and hasattr(lf, 'record_runtime_anomaly'):
+                                lf.record_runtime_anomaly("HOLIDAY_CALENDAR_UNVERIFIED", {"years": cov.get("target_years", []), "warnings": cov["warnings"]})
+                            if lf and hasattr(lf, 'send_telegram_alert'):
+                                lf.send_telegram_alert(f"⚠️ <b>HOLIDAY CALENDAR ACTION NEEDED</b>\n{warn_txt}")
 
                 self._check_memory_pressure()
 

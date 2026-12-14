@@ -8,12 +8,16 @@ import pytz
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'backtester'))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'live_bot'))
 
+from unittest.mock import patch
+import nse_holidays
 from nse_holidays import (
     is_trading_holiday,
     get_holiday_name,
     get_market_day_status,
     is_market_hours_now,
-    NSE_HOLIDAYS_2026
+    get_holiday_calendar_status,
+    NSE_HOLIDAYS_2026,
+    NSE_HOLIDAYS_2027,
 )
 import live_feed
 from live_feed import LiveManager, AutoPilotScheduler
@@ -140,6 +144,23 @@ class TestNSEHolidays(unittest.TestCase):
         self.assertEqual(manager.status, 'RUNNING')
         manager.stop()
         self.assertEqual(manager.status, 'STOPPED')
+
+    def test_2027_holidays_custom_overlay_and_calendar_coverage(self):
+        self.assertTrue(is_trading_holiday('2027-01-26'))
+        self.assertEqual(get_holiday_name('2027-01-26'), 'Republic Day')
+        cov_dec14 = get_holiday_calendar_status(datetime.date(2026, 12, 14))
+        self.assertFalse(cov_dec14['verified'])
+        self.assertEqual(cov_dec14['target_years'], [2026, 2027])
+
+        custom_path = os.path.join(self.test_dir.name, 'nse_holidays_custom.json')
+        import json
+        with open(custom_path, 'w') as f:
+            json.dump({'verified_years': [2027], 'holidays': {'2027-08-18': 'Test Custom Holiday'}}, f)
+        with patch.object(nse_holidays, 'CUSTOM_HOLIDAYS_PATH', custom_path):
+            self.assertTrue(is_trading_holiday('2027-08-18'))
+            self.assertEqual(get_holiday_name('2027-08-18'), 'Test Custom Holiday')
+            cov_verified = get_holiday_calendar_status(datetime.date(2026, 12, 14))
+            self.assertTrue(cov_verified['verified'])
 
 
 if __name__ == '__main__':

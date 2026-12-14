@@ -2384,12 +2384,130 @@ class TestLiveFeedEngine(unittest.TestCase):
                 {'date': today_str, 'type': 'PE', 'pnl': -1800.0, 'charges': 100.0, 'net_pnl': -1900.0, 'reason': 'Stop Loss (Initial)', 'entry_time': '10:15:00'},
             ], f)
         import pandas as pd
-        bars = pd.DataFrame([{'Datetime': ist.localize(datetime.datetime(2026, 12, 10, 9, 30)), 'Open': 25750.0, 'High': 25760.0, 'Low': 25740.0, 'Close': 25750.0}])
-        with patch('engine.download_nifty_spot_data', return_value=bars), \
+        bars = pd.DataFrame(
+            [{'Open': 25750.0, 'High': 25760.0, 'Low': 25740.0, 'Close': 25750.0}],
+            index=pd.DatetimeIndex([ist.localize(datetime.datetime(2026, 12, 10, 9, 30))], name='Datetime'),
+        )
+        with patch('live_feed.yf.download', return_value=bars), \
              patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
             mgr._sync_session(now)
         self.assertEqual(mgr.strategy_state['PE']['consec_sl'], 2)
         self.assertTrue(mgr.strategy_state['PE']['trend_frozen'])
+
+    def test_sync_session_empty_yfinance_recovers_ledger_and_strikes(self):
+        """Part 1 WS1: Empty yfinance bars never abort _sync_session before ledger recovery."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.lot_size = 65
+        mgr.enable_2sl_trend_freeze = True
+        mgr.strategy_state = {'CE': mgr._new_leg_state(), 'PE': mgr._new_leg_state()}
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 14, 11, 0, 0))
+        today_str = now.strftime('%Y-%m-%d')
+        with open(live_feed.TRADES_PATH, 'w') as f:
+            json.dump([
+                {'date': today_str, 'type': 'PE', 'strike': 26050, 'pnl': -3484.0, 'charges': 93.31, 'net_pnl': -3577.31, 'reason': 'Stop Loss (Initial)', 'entry_time': '09:30:16'},
+                {'date': today_str, 'type': 'PE', 'strike': 26050, 'pnl': -2866.5, 'charges': 94.64, 'net_pnl': -2961.14, 'reason': 'Stop Loss (Initial)', 'entry_time': '09:42:58'},
+            ], f)
+        import pandas as pd
+        with patch('live_feed.yf.download', return_value=pd.DataFrame()), \
+             patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)):
+            mgr._sync_session(now)
+        self.assertEqual(mgr.strategy_state['PE']['strike'], 26050)
+        self.assertEqual(mgr.strategy_state['PE']['consec_sl'], 2)
+        self.assertTrue(mgr.strategy_state['PE']['trend_frozen'])
+        self.assertAlmostEqual(mgr.realized_pnl, -6350.5, places=2)
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get('category') == 'SYNC_SPOT_FALLBACK_USED' for a in kb.get('anomalies', [])))
+
+    def test_reconcile_live_broker_drift_handles_qty_mismatch_and_unexpected_long(self):
+        """Part 1 WS2: 60s drift check fixes 1-vs-2 lot divergence and flags net LONG."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE_REAL"
+        mgr.lot_size = 65
+        mgr.kite = MagicMock()
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 14, 11, 15, 0))
+        mgr.strategy_state = {'PE': mgr._new_leg_state(), 'CE': mgr._new_leg_state()}
+        mgr.strategy_state['PE'].update({'strike': 26050, 'position': 'SHORT_2_LOTS', 'entry_price': 185.0, 'current_sl': 205.0, 'sl_order_id': 'SL-2LOT'})
+        mgr.strategy_state['CE'].update({'strike': 25850, 'position': 'SHORT_1_LOT', 'entry_price': 160.0, 'current_sl': 180.0, 'sl_order_id': 'SL-CE-1'})
+        mgr.kite.positions.return_value = {"net": [
+            {"exchange": "NFO", "tradingsymbol": "NIFTY26D1526050PE", "quantity": -65, "average_price": 185.0},
+            {"exchange": "NFO", "tradingsymbol": "NIFTY26D1525850CE", "quantity": 65, "average_price": 165.0},
+        ]}
+        mgr.kite.orders.return_value = []
+        with patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch.object(mgr, '_sync_exchange_sl_order', return_value=True) as mock_sync_sl, \
+             patch.object(mgr, 'cancel_zerodha_order') as mock_cancel, \
+             patch('live_feed.send_telegram_alert'):
+            mgr.reconcile_live_broker_drift(now)
+        self.assertEqual(mgr.strategy_state['PE']['position'], 'SHORT_1_LOT')
+        mock_sync_sl.assert_called_once()
+        self.assertEqual(mock_sync_sl.call_args[0][2], 65)
+        self.assertIsNone(mgr.strategy_state['CE']['position'])
+        mock_cancel.assert_called_once_with('SL-CE-1')
+        kb = live_feed.load_symbol_knowledge()
+        cats = {a.get('category') for a in kb.get('anomalies', [])}
+        self.assertIn('QTY_BROKER_DIVERGENCE_HEALED', cats)
+        self.assertIn('UNEXPECTED_BROKER_LONG', cats)
+
+    def test_0930_initial_quote_and_frozen_peak_heal_skip(self):
+        """Part 1 WS4: 09:30 selection fetches initial quotes immediately; _reconcile_peak_x skips frozen legs."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.status = "RUNNING"
+        mgr.session_id = 1
+        mgr.kite_configured = True
+        mgr.kite = MagicMock()
+        mgr.strategy_state = {'PE': mgr._new_leg_state(), 'CE': mgr._new_leg_state()}
+        mgr.kite.quote.side_effect = [
+            {'NSE:NIFTY 50': {'last_price': 25929.0}},
+            {
+                'NFO:NIFTY26D1526050PE': {'last_price': 182.4, 'ohlc': {'high': 187.2, 'low': 175.0}},
+                'NFO:NIFTY26D1525850CE': {'last_price': 160.2, 'ohlc': {'high': 296.05, 'low': 155.0}},
+            },
+        ]
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 14, 9, 30, 5))
+        def stop_once(_secs):
+            mgr.status = "STOPPED"
+        with patch.object(mgr, 'get_current_time', return_value=now), \
+             patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch.object(mgr, '_sync_session'), \
+             patch.object(mgr, '_resolve_and_subscribe_tokens'), \
+             patch.object(mgr, '_reconcile_peak_x_from_exchange'), \
+             patch.object(mgr, '_sync_active_sl_orders'), \
+             patch.object(mgr, 'get_margin_metrics', return_value={}), \
+             patch('live_feed.time.sleep', side_effect=stop_once):
+            mgr._run_loop(1)
+        self.assertAlmostEqual(mgr.strategy_state['PE']['day_high'], 187.2, places=2)
+        self.assertAlmostEqual(mgr.strategy_state['CE']['day_high'], 296.05, places=2)
+
+        # Frozen / win-locked legs must be skipped by _reconcile_peak_x_from_exchange
+        mgr.kite.quote.reset_mock()
+        mgr.kite.quote.side_effect = None
+        mgr.last_peak_reconcile_time = 0.0
+        mgr.strategy_state['PE'].update({'position': None, 'trend_frozen': True})
+        mgr.strategy_state['CE'].update({'position': None, 'target_win_locked': True})
+        mgr.lock_leg_after_target_win = True
+        mgr._reconcile_peak_x_from_exchange(now)
+        mgr.kite.quote.assert_not_called()
+
+    def test_inception_summary_uses_net_pnl_after_charges(self):
+        """Part 1 WS5: get_inception_summary classifies wins/losses and profit factor via net_pnl."""
+        with open(live_feed.TRADES_PATH, 'w') as f:
+            json.dump([
+                {'date': '2026-12-10', 'type': 'CE', 'pnl': 50.0, 'charges': 80.0, 'net_pnl': -30.0},
+                {'date': '2026-12-10', 'type': 'PE', 'pnl': 1000.0, 'charges': 100.0, 'net_pnl': 900.0},
+            ], f)
+        summary = live_feed.get_inception_summary()
+        self.assertEqual(summary['winning_trades'], 1)
+        self.assertEqual(summary['losing_trades'], 1)
+        self.assertEqual(summary['win_rate'], 50.0)
+        self.assertEqual(summary['gross_profit'], 900.0)
+        self.assertEqual(summary['gross_loss'], 30.0)
+        self.assertEqual(summary['profit_factor'], 30.0)
 
     def test_min_day_high_floor_and_eod_slippage_health_telemetry(self):
         """Phase 2.3 & 3.1: min_day_high blocks cheap options; EOD persists slippage_stats & health_score."""

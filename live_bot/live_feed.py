@@ -227,21 +227,24 @@ def get_inception_summary(unrealized_pnl=0.0):
             "start_date": "N/A",
         }
 
-    realized_pnl = sum(float(t.get('pnl', 0.0)) for t in trades)
-    total_charges = sum(float(t.get('charges', 0.0)) for t in trades)
-    net_realized_pnl = realized_pnl - total_charges
+    def slice_net(t):
+        return float(t['net_pnl']) if t.get('net_pnl') is not None else (float(t.get('pnl', 0.0) or 0.0) - float(t.get('charges', 0.0) or 0.0))
+
+    realized_pnl = sum(float(t.get('pnl', 0.0) or 0.0) for t in trades)
+    total_charges = sum(float(t.get('charges', 0.0) or 0.0) for t in trades)
+    net_realized_pnl = sum(slice_net(t) for t in trades)
     total_pnl = realized_pnl + float(unrealized_pnl)
     net_total_pnl = net_realized_pnl + float(unrealized_pnl)
     total_trades = len(trades)
-    winning_trades = [t for t in trades if float(t.get('pnl', 0.0)) > 0]
-    losing_trades = [t for t in trades if float(t.get('pnl', 0.0)) < 0]
+    winning_trades = [t for t in trades if slice_net(t) > 0]
+    losing_trades = [t for t in trades if slice_net(t) < 0]
 
     win_count = len(winning_trades)
     lose_count = len(losing_trades)
     win_rate = (win_count / total_trades * 100.0) if total_trades > 0 else 0.0
 
-    gross_profit = sum(float(t.get('pnl', 0.0)) for t in winning_trades)
-    gross_loss = abs(sum(float(t.get('pnl', 0.0)) for t in losing_trades))
+    gross_profit = sum(slice_net(t) for t in winning_trades)
+    gross_loss = abs(sum(slice_net(t) for t in losing_trades))
     profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else "N/A"
 
     dates = [t.get('date') for t in trades if t.get('date')]
@@ -401,6 +404,7 @@ class LiveManager(KiteBrokerMixin):
         self._last_preflight_attempt_mono = 0.0
         self._margin_fail_log_mono = {}
         self._last_lock_warn_mono = 0.0
+        self._unexpected_long_alert_mono = {}
 
     def _get_leg_lock(self, opt_type):
         locks = getattr(self, '_leg_locks', None)
@@ -877,6 +881,51 @@ class LiveManager(KiteBrokerMixin):
                     st.pop('remaining_qty_override', None)
                     record_runtime_anomaly("STATE_BROKER_DIVERGENCE_HEALED", {"leg": opt_type, "strike": strike, "action": "CLEARED_STALE_LOCAL"})
                     self.persist_state()
+                elif net_qty > 0:
+                    now_m = time.monotonic()
+                    last_long_m = getattr(self, '_unexpected_long_alert_mono', {}).get(opt_type)
+                    if last_long_m is None or (now_m - last_long_m) >= 3600.0:
+                        if not hasattr(self, '_unexpected_long_alert_mono'):
+                            self._unexpected_long_alert_mono = {}
+                        self._unexpected_long_alert_mono[opt_type] = now_m
+                        self.add_log(f"🚨 [UNEXPECTED_BROKER_LONG] {opt_type} {strike} has net +{net_qty} LONG on Zerodha!")
+                        record_runtime_anomaly("UNEXPECTED_BROKER_LONG", {"leg": opt_type, "strike": strike, "net_qty": net_qty})
+                        send_telegram_alert(f"🚨 <b>UNEXPECTED NET LONG POSITION</b>\n{tsym} has net +{net_qty} qty on Zerodha! Immediate review required.")
+                    if st.get('position') is not None:
+                        if st.get('sl_order_id'):
+                            self.cancel_zerodha_order(st['sl_order_id'])
+                        st['position'] = None
+                        st['sl_order_id'] = None
+                        st['unrealized'] = 0.0
+                        st.pop('remaining_qty_override', None)
+                        self.persist_state()
+                elif st.get('position') is not None and net_qty < 0 and not st.get('entry_order_id'):
+                    entry_in_flight = any(
+                        o.get("tradingsymbol") == tsym and o.get("transaction_type") == "SELL"
+                        for o in open_orders
+                    )
+                    if not entry_in_flight:
+                        abs_q = abs(net_qty)
+                        expected_abs = int(st.get('remaining_qty_override') or (self.lot_size * (2 if st['position'] == 'SHORT_2_LOTS' else 1)))
+                        if abs_q != expected_abs:
+                            new_pos = 'SHORT_1_LOT' if abs_q <= self.lot_size else 'SHORT_2_LOTS'
+                            st['position'] = new_pos
+                            if abs_q not in (self.lot_size, 2 * self.lot_size):
+                                st['remaining_qty_override'] = abs_q
+                            else:
+                                st.pop('remaining_qty_override', None)
+                            avg_p = float(broker_p.get("average_price") or broker_p.get("sell_price") or st.get('entry_price') or 0.0)
+                            if avg_p > 0:
+                                st['entry_price'] = round_to_tick(avg_p)
+                            self.add_log(f"🚨 [QTY_DRIFT_HEALED] {opt_type} {strike} local {expected_abs} qty -> Zerodha {abs_q} qty ({new_pos}). Resyncing SL-L.")
+                            record_runtime_anomaly("QTY_BROKER_DIVERGENCE_HEALED", {"leg": opt_type, "strike": strike, "expected": expected_abs, "broker_qty": abs_q})
+                            send_telegram_alert(f"🚨 <b>LOT QTY DRIFT HEALED</b>\n{tsym}: Local {expected_abs} qty corrected to broker {abs_q} qty ({new_pos}).")
+                            sl_match = next((o for o in open_orders if o.get("tradingsymbol") == tsym and o.get("transaction_type") == "BUY" and o.get("order_type") == "SL"), None)
+                            if sl_match and int(sl_match.get("quantity", 0) or 0) == abs_q:
+                                st['sl_order_id'] = sl_match.get("order_id")
+                            elif st.get('current_sl', 0.0) > 0:
+                                self._sync_exchange_sl_order(opt_type, strike, abs_q, st['current_sl'], current_time, st) or self._arm_exchange_sl(opt_type, strike, abs_q, st['current_sl'], current_time, st)
+                            self.persist_state()
                 elif st.get('position') is None and net_qty < 0 and not st.get('entry_order_id'):
                     abs_q = abs(net_qty)
                     avg_p = float(broker_p.get("average_price") or broker_p.get("sell_price") or st.get('price') or 0.0)
@@ -1370,42 +1419,78 @@ class LiveManager(KiteBrokerMixin):
             saved_state = load_live_state()
             saved_pe_k = (saved_state or {}).get('strategy_state', {}).get('PE', {}).get('strike') if saved_state and saved_state.get('date') == target_date_str else None
             saved_ce_k = (saved_state or {}).get('strategy_state', {}).get('CE', {}).get('strike') if saved_state and saved_state.get('date') == target_date_str else None
+            pe_strike = int(saved_pe_k) if saved_pe_k else None
+            ce_strike = int(saved_ce_k) if saved_ce_k else None
 
-            if self.mode in ["LIVE", "LIVE_REAL"] and saved_pe_k and saved_ce_k:
-                pe_strike = int(saved_pe_k)
-                ce_strike = int(saved_ce_k)
+            if self.mode in ["LIVE", "LIVE_REAL"] and pe_strike and ce_strike:
                 self.strategy_state.setdefault('PE', self._new_leg_state())['strike'] = pe_strike
                 self.strategy_state.setdefault('CE', self._new_leg_state())['strike'] = ce_strike
                 self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
                 self.add_log(f"[Sync] Restored 09:30 Strikes from live_state.json: PE {pe_strike} | CE {ce_strike}")
             else:
-                df = yf.download(tickers=self.symbol, period='1d', interval='1m')
-                if df.empty:
+                df = pd.DataFrame()
+                try:
+                    raw_df = yf.download(tickers=self.symbol, period='1d', interval='1m')
+                    if raw_df is not None and not raw_df.empty:
+                        if isinstance(raw_df.columns, pd.MultiIndex):
+                            raw_df.columns = [col[0] for col in raw_df.columns]
+                        raw_df = raw_df.reset_index()
+                        raw_df['Datetime'] = pd.to_datetime(raw_df['Datetime'])
+                        try:
+                            raw_df['Datetime'] = raw_df['Datetime'].dt.tz_convert('Asia/Kolkata')
+                        except TypeError:
+                            if raw_df['Datetime'].dt.tz is None:
+                                raw_df['Datetime'] = raw_df['Datetime'].dt.localize('UTC').dt.tz_convert('Asia/Kolkata')
+                        same_day = raw_df[raw_df['Datetime'].dt.strftime('%Y-%m-%d') == target_date_str]
+                        raw_df = (same_day if not same_day.empty else raw_df[raw_df['Datetime'] <= current_time]).sort_values('Datetime').reset_index(drop=True)
+                        raw_df = raw_df[raw_df['Datetime'] <= current_time].sort_values('Datetime').reset_index(drop=True)
+                        df = raw_df
+                except Exception as yf_err:
+                    self.add_log(f"⚠️ [Sync] Historical spot download fallback needed: {yf_err}")
+
+                bars_before_930 = df[df['Datetime'].dt.time <= datetime.time(9, 30)] if not df.empty else pd.DataFrame()
+                if not bars_before_930.empty:
+                    spot_930 = float(bars_before_930.iloc[-1]['Close'])
+                    pe_strike = round_to_nearest_strike(spot_930 + self.strike_offset_pe)
+                    ce_strike = round_to_nearest_strike(spot_930 + self.strike_offset_ce)
+                    self.strategy_state['PE']['strike'] = pe_strike
+                    self.strategy_state['CE']['strike'] = ce_strike
+                    self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
+                    self.add_log(f"Strikes Selected at 09:30 AM close ({spot_930:.2f}): PE {pe_strike} | CE {ce_strike}")
+                elif self.mode == "MOCK":
                     self.add_log("No historical spot data available for today yet. Waiting for market ticks.")
                     return
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = [col[0] for col in df.columns]
-                df = df.reset_index()
-                df['Datetime'] = pd.to_datetime(df['Datetime'])
-                try:
-                    df['Datetime'] = df['Datetime'].dt.tz_convert('Asia/Kolkata')
-                except TypeError:
-                    if df['Datetime'].dt.tz is None:
-                        df['Datetime'] = df['Datetime'].dt.localize('UTC').dt.tz_convert('Asia/Kolkata')
-                df = df[df['Datetime'] <= current_time].sort_values('Datetime').reset_index(drop=True)
-                if df.empty:
-                    return
-                bars_before_930 = df[df['Datetime'].dt.time <= datetime.time(9, 30)]
-                if bars_before_930.empty:
-                    self.add_log("Time is before 09:30 AM. Ticks will be processed in real-time.")
-                    return
-                spot_930 = bars_before_930.iloc[-1]['Close']
-                pe_strike = round_to_nearest_strike(spot_930 + self.strike_offset_pe)
-                ce_strike = round_to_nearest_strike(spot_930 + self.strike_offset_ce)
-                self.strategy_state['PE']['strike'] = pe_strike
-                self.strategy_state['CE']['strike'] = ce_strike
-                self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
-                self.add_log(f"Strikes Selected at 09:30 AM close ({spot_930:.2f}): PE {pe_strike} | CE {ce_strike}")
+                else:
+                    # Autonomous self-healing strike recovery when yfinance 1m bars are absent/stale
+                    today_tr_hint = [t for t in load_live_trades() if t.get('date') == target_date_str]
+                    for tr_h in today_tr_hint:
+                        if tr_h.get('type') == 'PE' and tr_h.get('strike'):
+                            pe_strike = int(tr_h['strike'])
+                        elif tr_h.get('type') == 'CE' and tr_h.get('strike'):
+                            ce_strike = int(tr_h['strike'])
+                    if (not pe_strike or not ce_strike) and self.kite:
+                        try:
+                            spot_q = self.kite.quote(["NSE:NIFTY 50"])
+                            spot_est = float(spot_q.get("NSE:NIFTY 50", {}).get("last_price", 0.0) or 0.0)
+                            if spot_est > 0:
+                                pe_strike = pe_strike or round_to_nearest_strike(spot_est + self.strike_offset_pe)
+                                ce_strike = ce_strike or round_to_nearest_strike(spot_est + self.strike_offset_ce)
+                        except Exception:
+                            pass
+                    if (not pe_strike or not ce_strike) and float(getattr(self, 'spot_price', 0.0) or 0.0) > 0:
+                        spot_est = float(self.spot_price)
+                        pe_strike = pe_strike or round_to_nearest_strike(spot_est + self.strike_offset_pe)
+                        ce_strike = ce_strike or round_to_nearest_strike(spot_est + self.strike_offset_ce)
+                    if pe_strike:
+                        self.strategy_state['PE']['strike'] = pe_strike
+                    if ce_strike:
+                        self.strategy_state['CE']['strike'] = ce_strike
+                    if pe_strike or ce_strike:
+                        self._strikes_selected_utc = datetime.datetime.now(datetime.timezone.utc)
+                        self.add_log(f"⚡ [Sync Self-Heal] Recovered strikes without yfinance bars: PE {pe_strike} | CE {ce_strike}")
+                    else:
+                        self.add_log("⚠️ [Sync] No 09:30 spot bars yet; proceeding directly to ledger & broker state recovery.")
+                    record_runtime_anomaly("SYNC_SPOT_FALLBACK_USED", {"date": target_date_str, "pe_strike": pe_strike, "ce_strike": ce_strike})
 
             modes = [m for m in ('PE', 'CE') if self.strategy_type in (f'{m}_SELL', 'BOTH')]
             expiry_date = self.get_nearest_nifty_expiry(current_time)
@@ -2073,6 +2158,9 @@ class LiveManager(KiteBrokerMixin):
         sym_map = {}
         for opt_type in ['PE', 'CE']:
             st = self.strategy_state.get(opt_type, {})
+            win_locked = bool(getattr(self, 'lock_leg_after_target_win', True) and st.get('target_win_locked', False))
+            if st.get('trend_frozen') or win_locked:
+                continue
             if st.get('strike') is not None and st.get('position') is None and st.get('day_high', 0.0) > 0:
                 sym = self.get_option_symbol(st['strike'], opt_type, current_time)
                 if sym:
@@ -2464,11 +2552,39 @@ class LiveManager(KiteBrokerMixin):
                 if t_time >= datetime.time(9, 30) and self.strategy_state['PE']['strike'] is None:
                     pe_strike = round_to_nearest_strike(spot + self.strike_offset_pe)
                     ce_strike = round_to_nearest_strike(spot + self.strike_offset_ce)
+                    init_quotes = {}
+                    if self.mode in ["LIVE", "LIVE_REAL"] and self.kite is not None:
+                        try:
+                            init_pe_sym = self.get_option_symbol(pe_strike, 'PE', current_time)
+                            init_ce_sym = self.get_option_symbol(ce_strike, 'CE', current_time)
+                            init_syms = [s for s in (init_pe_sym, init_ce_sym) if s]
+                            if init_syms:
+                                init_quotes = self.kite.quote(init_syms) or {}
+                        except Exception as iq_err:
+                            self.add_log(f"⚠️ Notice fetching 09:30 option quotes: {iq_err}")
+                            init_pe_sym = init_ce_sym = None
+                    else:
+                        init_pe_sym = init_ce_sym = None
                     for opt_type in ['PE', 'CE']:
                         st = self.strategy_state[opt_type]
                         st['strike'] = pe_strike if opt_type == 'PE' else ce_strike
-                        o_p = (pe_price if opt_type == 'PE' else ce_price) if self.mode in ["LIVE", "LIVE_REAL"] else black_scholes(spot, st['strike'], t_years, self.r, self.iv, opt_type)
-                        o_h = (pe_high if opt_type == 'PE' else ce_high) if self.mode in ["LIVE", "LIVE_REAL"] else o_p
+                        q_sym = init_pe_sym if opt_type == 'PE' else init_ce_sym
+                        qd = init_quotes.get(q_sym, {}) if q_sym else {}
+                        if qd:
+                            o_p = float(qd.get("last_price", 0.0) or 0.0)
+                            o_h = float(qd.get("ohlc", {}).get("high", o_p) or o_p)
+                            b_i, a_i = self._extract_depth_top(qd)
+                            if b_i > 0:
+                                st['best_bid'] = b_i
+                            if a_i > 0:
+                                st['best_ask'] = a_i
+                            if opt_type == 'PE':
+                                pe_price, pe_high = o_p, o_h
+                            else:
+                                ce_price, ce_high = o_p, o_h
+                        else:
+                            o_p = (pe_price if opt_type == 'PE' else ce_price) if self.mode in ["LIVE", "LIVE_REAL"] else black_scholes(spot, st['strike'], t_years, self.r, self.iv, opt_type)
+                            o_h = (pe_high if opt_type == 'PE' else ce_high) if self.mode in ["LIVE", "LIVE_REAL"] else o_p
                         if o_p > 0:
                             st['price'] = o_p
                             st['day_high'] = max(st['day_high'], o_h)

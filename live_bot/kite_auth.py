@@ -7,7 +7,6 @@ import struct
 import json
 from urllib.parse import urlparse, parse_qs, urljoin
 import requests
-from playwright.sync_api import sync_playwright
 from kiteconnect import KiteConnect
 
 SCRATCH_DIR = os.path.join(os.path.dirname(__file__), "scratch")
@@ -154,6 +153,7 @@ def _automate_kite_login_http(api_key, api_secret, user_id, password, totp_secre
 
 def _automate_kite_login_playwright(api_key, api_secret, user_id, password, totp_secret=None):
     """Fallback Playwright Chromium login if direct HTTP flow is challenged or changes."""
+    from playwright.sync_api import sync_playwright
     write_kite_status("INITIALIZING", "Launching fallback browser...")
     kite = KiteConnect(api_key=api_key)
     login_url = kite.login_url()

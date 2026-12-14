@@ -90,7 +90,15 @@ document.addEventListener('DOMContentLoaded', () => {
             strategy_type: strategyType, strike_offset_pe: strikeOffsetPe,
             strike_offset_ce: strikeOffsetCe, entry_discount: entryDiscount,
             lot_1_target: lot1Target, max_reentries: maxReentries,
-            lot_size: lotSize, iv: 15, r: 7 // default dynamic falls back
+            lot_size: lotSize, iv: 15, r: 7,
+            entry_cutoff_time: (document.getElementById('pb_entry_cutoff_time')?.value ?? '14:15').trim(),
+            min_day_high: parseFloat(document.getElementById('pb_min_day_high')?.value ?? '90') || 0,
+            runaway_block_pct: parseFloat(document.getElementById('pb_runaway_block_pct')?.value ?? '50') || 0,
+            post_sl_cooldown_seconds: parseInt(document.getElementById('pb_post_sl_cooldown')?.value ?? '20', 10) || 0,
+            enable_2sl_trend_freeze: document.getElementById('pb_enable_2sl')?.checked ?? true,
+            lock_leg_after_target_win: document.getElementById('pb_1_win_done')?.checked ?? true,
+            runaway_unlock_on_reversion: document.getElementById('pb_runaway_unlock')?.checked ?? true,
+            realistic_paper_charges: document.getElementById('pb_realistic_charges')?.checked ?? true
         };
         
         try {

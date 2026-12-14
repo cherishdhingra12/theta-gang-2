@@ -380,29 +380,39 @@ def api_playback_control():
         action = data.get('action')
         
         if action == 'start':
+            from live_feed import load_strategy_config
+            cfg = load_strategy_config()
             symbol = data.get('symbol', '^NSEI')
             date_str = data.get('date', '')
             speed = data.get('speed', 1.0)
-            capital = data.get('capital', 200000.0)
-            strategy_type = data.get('strategy_type', 'BOTH')
-            strike_offset_pe = data.get('strike_offset_pe', 100)
-            strike_offset_ce = data.get('strike_offset_ce', -100)
-            entry_discount = data.get('entry_discount', 10.0)
-            lot_1_target = data.get('lot_1_target', 40.0)
-            max_reentries = data.get('max_reentries', 5)
-            lot_size = data.get('lot_size', 65)
-            iv = data.get('iv', 15.0)
-            r = data.get('r', 7.0)
-            
+            capital = data.get('capital', cfg.get('capital', 500000.0))
+            strategy_type = data.get('strategy_type', cfg.get('strategy_type', 'BOTH'))
+            strike_offset_pe = data.get('strike_offset_pe', cfg.get('strike_offset_pe', 100))
+            strike_offset_ce = data.get('strike_offset_ce', cfg.get('strike_offset_ce', -100))
+            entry_discount = data.get('entry_discount', cfg.get('entry_discount', 10.0))
+            lot_1_target = data.get('lot_1_target', cfg.get('lot_1_target', 40.0))
+            max_reentries = data.get('max_reentries', cfg.get('max_reentries', 5))
+            lot_size = data.get('lot_size', cfg.get('lot_size', 65))
+            iv = data.get('iv', cfg.get('iv', 15.0))
+            r = data.get('r', cfg.get('r', 7.0))
+
             if not date_str:
                 return jsonify({'error': 'Date is required for simulation.'}), 400
-                
+
             playback_manager.start(
                 symbol=symbol, date_str=date_str, speed=speed, capital=capital,
                 strategy_type=strategy_type, strike_offset_pe=strike_offset_pe,
                 strike_offset_ce=strike_offset_ce, entry_discount=entry_discount,
                 lot_1_target=lot_1_target, max_reentries=max_reentries,
-                lot_size=lot_size, iv=iv, r=r
+                lot_size=lot_size, iv=iv, r=r,
+                enable_2sl_trend_freeze=_parse_bool_arg(data.get('enable_2sl_trend_freeze'), cfg.get('enable_2sl_trend_freeze', True)),
+                lock_leg_after_target_win=_parse_bool_arg(data.get('lock_leg_after_target_win'), cfg.get('lock_leg_after_target_win', True)),
+                runaway_block_pct=float(data.get('runaway_block_pct', cfg.get('runaway_block_pct', 50.0))),
+                runaway_unlock_on_reversion=_parse_bool_arg(data.get('runaway_unlock_on_reversion'), cfg.get('runaway_unlock_on_reversion', True)),
+                post_sl_cooldown_seconds=int(data.get('post_sl_cooldown_seconds', cfg.get('post_sl_cooldown_seconds', 20))),
+                entry_cutoff_time=str(data.get('entry_cutoff_time', cfg.get('entry_cutoff_time', '14:15')) or ''),
+                realistic_paper_charges=_parse_bool_arg(data.get('realistic_paper_charges', data.get('realistic_charges')), cfg.get('realistic_paper_charges', True)),
+                min_day_high=float(data.get('min_day_high', cfg.get('min_day_high', 90.0)) or 0.0),
             )
         elif action == 'pause':
             playback_manager.pause()
@@ -459,18 +469,20 @@ def api_live_control():
         action = data.get('action')
         
         if action == 'start':
-            autopilot_scheduler.manually_stopped_today = False
-            mode = data.get('mode', 'MOCK')
-            capital = data.get('capital', 200000.0)
-            strategy_type = data.get('strategy_type', 'BOTH')
-            strike_offset_pe = data.get('strike_offset_pe', 100)
-            strike_offset_ce = data.get('strike_offset_ce', -100)
-            entry_discount = data.get('entry_discount', 10.0)
-            lot_1_target = data.get('lot_1_target', 40.0)
-            max_reentries = data.get('max_reentries', 5)
-            lot_size = data.get('lot_size', 65)
-            iv = data.get('iv', 15.0)
-            r = data.get('r', 7.0)
+            from live_feed import autopilot_scheduler as _ap, load_strategy_config
+            cfg = load_strategy_config()
+            _ap.manually_stopped_today = False
+            mode = data.get('mode', cfg.get('mode', 'LIVE'))
+            capital = data.get('capital', cfg.get('capital', 500000.0))
+            strategy_type = data.get('strategy_type', cfg.get('strategy_type', 'BOTH'))
+            strike_offset_pe = data.get('strike_offset_pe', cfg.get('strike_offset_pe', 100))
+            strike_offset_ce = data.get('strike_offset_ce', cfg.get('strike_offset_ce', -100))
+            entry_discount = data.get('entry_discount', cfg.get('entry_discount', 10.0))
+            lot_1_target = data.get('lot_1_target', cfg.get('lot_1_target', 40.0))
+            max_reentries = data.get('max_reentries', cfg.get('max_reentries', 5))
+            lot_size = data.get('lot_size', cfg.get('lot_size', 65))
+            iv = data.get('iv', cfg.get('iv', 15.0))
+            r = data.get('r', cfg.get('r', 7.0))
             
             live_manager.start(
                 mode=mode, capital=capital, strategy_type=strategy_type,

@@ -11,8 +11,8 @@
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Main Stylesheets -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=14.0">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/paper.css') }}?v=12.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=15.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/paper.css') }}?v=15.0">
     <!-- Chart.js CDN -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -112,6 +112,37 @@
                     </div>
                 </div>
 
+                <!-- Phase B Parity Guardrails -->
+                <div class="form-section">
+                    <h3 class="section-title"><i class="fa-solid fa-shield-halved"></i> Phase B Parity Guardrails</h3>
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label for="pb_entry_cutoff_time">Entry Cutoff (IST)</label>
+                            <input type="text" id="pb_entry_cutoff_time" value="14:15" placeholder="HH:MM or blank">
+                        </div>
+                        <div class="form-group half">
+                            <label for="pb_min_day_high">Min Day High (₹)</label>
+                            <input type="number" id="pb_min_day_high" value="90" min="0" step="5">
+                        </div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label for="pb_runaway_block_pct">Runaway Shield (%)</label>
+                            <input type="number" id="pb_runaway_block_pct" value="50" min="0" max="200" step="5">
+                        </div>
+                        <div class="form-group half">
+                            <label for="pb_post_sl_cooldown">SL Cooldown (s)</label>
+                            <input type="number" id="pb_post_sl_cooldown" value="20" min="0" max="300" step="5">
+                        </div>
+                    </div>
+                    <div class="guardrail-toggles-grid">
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="pb_enable_2sl" checked> <span>2-SL Freeze</span></label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="pb_1_win_done" checked> <span>1-Win-Done</span></label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="pb_runaway_unlock" checked> <span>Runaway Unlock</span></label>
+                        <label class="guardrail-toggle-item"><input type="checkbox" id="pb_realistic_charges" checked> <span>Zerodha Fees</span></label>
+                    </div>
+                </div>
+
                 <!-- Simulation Control Buttons -->
                 <div class="control-actions">
                     <button type="button" id="start-btn" class="btn btn-start"><i class="fa-solid fa-play"></i> Start Playback</button>
@@ -143,7 +174,7 @@
             <section class="live-accounts-bar">
                 <div class="live-acc-card">
                     <span class="live-acc-title">Account Value</span>
-                    <span class="live-acc-value" id="live-net-equity">₹2,00,000.00</span>
+                    <span class="live-acc-value" id="live-net-equity">₹5,00,000.00</span>
                 </div>
                 <div class="live-acc-card">
                     <span class="live-acc-title">Realized PnL</span>
@@ -230,6 +261,6 @@
     </div>
 
     <!-- Main JavaScript App -->
-    <script src="{{ url_for('static', filename='js/paper.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/paper.js') }}?v=15.0"></script>
 </body>
 </html>

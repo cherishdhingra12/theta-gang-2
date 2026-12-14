@@ -169,6 +169,19 @@ class TestAppRoutes(unittest.TestCase):
             self.assertEqual(stop_res.status_code, 200)
             self.assertEqual(stop_res.get_json()['manager_status'], 'STOPPED')
 
+            # Playback API accepts Phase B guardrails cleanly
+            with patch.object(app_module.playback_manager, 'start') as mock_pb_start:
+                pb_res = self.client.post(
+                    '/api/playback/control',
+                    json={'action': 'start', 'date': '2026-12-10', 'entry_cutoff_time': '13:45', 'min_day_high': 110},
+                    headers=self.auth_hdr,
+                )
+            self.assertEqual(pb_res.status_code, 200)
+            mock_pb_start.assert_called_once()
+            self.assertEqual(mock_pb_start.call_args.kwargs['entry_cutoff_time'], '13:45')
+            self.assertEqual(mock_pb_start.call_args.kwargs['min_day_high'], 110.0)
+            self.assertEqual(mock_pb_start.call_args.kwargs['capital'], 500000.0)
+
             # Build synthetic dataframe for /api/backtest parity test
             import pandas as pd
             ist = pytz.timezone('Asia/Kolkata')

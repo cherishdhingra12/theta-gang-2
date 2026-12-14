@@ -295,11 +295,15 @@ document.addEventListener('DOMContentLoaded', () => {
         writeToTerminal('>> SYSTEM: Saving configuration details...', 'system');
         const payloadConfig = collectLiveConfigPayload();
         try {
-            await fetch('/api/live/config', {
+            const cfgRes = await fetch('/api/live/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payloadConfig)
             });
+            if (cfgRes.ok) {
+                const cfgJson = await cfgRes.json();
+                renderActiveRulesPill(cfgJson.config || payloadConfig);
+            }
         } catch (e) {
             console.error("Failed to auto-save config before start:", e);
         }
@@ -985,8 +989,8 @@ document.addEventListener('DOMContentLoaded', () => {
             activePositionsMarginBar.innerHTML = `
                 <div>
                     <i class="fa-solid fa-circle-info" style="color: #3B82F6; margin-right: 8px;"></i>
-                    <span style="color: var(--text-secondary); font-size: 0.85rem;">Peak Margin Estimate (2 Lots CE & PE Short):</span> <strong style="font-size: 0.95rem; margin-left: 5px;">~₹2,50,000</strong>
-                    <span style="color: var(--text-secondary); font-size: 0.85rem; margin-left: 15px;">Recommended Safe Capital:</span> <strong style="font-size: 0.95rem; margin-left: 5px; color: #3B82F6;">₹3,00,000</strong>
+                    <span style="color: var(--text-secondary); font-size: 0.85rem;">Peak Margin Estimate (2 Lots CE & PE Short):</span> <strong style="font-size: 0.95rem; margin-left: 5px;">~₹4,10,000</strong>
+                    <span style="color: var(--text-secondary); font-size: 0.85rem; margin-left: 15px;">Recommended Safe Capital:</span> <strong style="font-size: 0.95rem; margin-left: 5px; color: #3B82F6;">₹4,50,000+</strong>
                 </div>
             `;
         }
