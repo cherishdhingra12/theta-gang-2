@@ -1,7 +1,7 @@
 {
   "auto_pilot": true,
   "mode": "LIVE",
-  "capital": 500000.0,
+  "capital": 675000.0,
   "strategy_type": "BOTH",
   "strike_offset_pe": 100,
   "strike_offset_ce": -100,

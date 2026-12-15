@@ -989,8 +989,8 @@ document.addEventListener('DOMContentLoaded', () => {
             activePositionsMarginBar.innerHTML = `
                 <div>
                     <i class="fa-solid fa-circle-info" style="color: #3B82F6; margin-right: 8px;"></i>
-                    <span style="color: var(--text-secondary); font-size: 0.85rem;">Peak Margin Estimate (2 Lots CE & PE Short):</span> <strong style="font-size: 0.95rem; margin-left: 5px;">~₹4,10,000</strong>
-                    <span style="color: var(--text-secondary); font-size: 0.85rem; margin-left: 15px;">Recommended Safe Capital:</span> <strong style="font-size: 0.95rem; margin-left: 5px; color: #3B82F6;">₹4,50,000+</strong>
+                    <span style="color: var(--text-secondary); font-size: 0.85rem;">Peak Margin Estimate (2L PE+CE):</span> <strong style="font-size: 0.95rem; margin-left: 5px;">~₹4.0L Normal / ~₹5.8L Expiry</strong>
+                    <span style="color: var(--text-secondary); font-size: 0.85rem; margin-left: 15px;">Recommended Safe Capital:</span> <strong style="font-size: 0.95rem; margin-left: 5px; color: #3B82F6;">₹6,75,000 (BOTH) / ₹5,50,000 (PE)</strong>
                 </div>
             `;
         }

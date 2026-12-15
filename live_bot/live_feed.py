@@ -74,12 +74,12 @@ def record_runtime_anomaly(category, details=None):
         if "anomalies" not in data:
             data["anomalies"] = []
         now_iso = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).isoformat()
-        if category in ("LOG_FLOOD_THROTTLED", "LOCK_HOLD_DURATION_HIGH") and isinstance(details, dict):
-            key_val = details.get("tag") or details.get("caller")
+        if category in ("LOG_FLOOD_THROTTLED", "LOCK_HOLD_DURATION_HIGH", "MARGIN_ENTRY_SUPPRESSED", "PREFLIGHT_MARGIN_SHORTFALL") and isinstance(details, dict):
+            key_val = details.get("tag") or details.get("caller") or details.get("leg") or details.get("strategy_type")
             hour_prefix = now_iso[:13]
             if any(
                 a.get("category") == category
-                and (a.get("tag") or a.get("caller")) == key_val
+                and (a.get("tag") or a.get("caller") or a.get("leg") or a.get("strategy_type")) == key_val
                 and str(a.get("timestamp", "")).startswith(hour_prefix)
                 for a in data["anomalies"]
             ):
@@ -575,18 +575,24 @@ class LiveManager(KiteBrokerMixin):
         self._cached_calculated_margins = None
         self._cached_calculated_margins_time = 0.0
         self._cached_calculated_margins_key = None
+        self._last_basket_initial_margin = 0.0
+        self._last_basket_initial_key = None
         self._cached_broker_margins = None
         self._cached_broker_margins_time = 0.0
+        self._cached_flat_strategy_margin = None
+        self._cached_flat_strategy_margin_time = 0.0
+        self._cached_flat_strategy_margin_key = None
 
     def _check_entry_margin_ok(self, opt_type, extra_lots, current_time):
-        """Enforce 1.15x post-hedge margin parity across LIVE & LIVE_REAL without tick/alert storms."""
+        """Enforce 1.15x post-hedge & upfront initial margin parity across LIVE & LIVE_REAL with 15m alert dedup."""
         if self.mode not in ("LIVE", "LIVE_REAL"):
             return True
         combined_req, _ = self.calculate_margins(current_time, extra_leg=opt_type, extra_lots=extra_lots)
         if combined_req <= 0:
             return True
 
-        required_total = combined_req * 1.15
+        init_req = float(getattr(self, '_last_basket_initial_margin', 0.0) or 0.0)
+        required_total = max(combined_req * 1.15, init_req)
         if self.mode == "LIVE_REAL" and self.kite:
             margins_info = self.get_live_broker_margins()
             free_cash = float(margins_info.get("available", 0.0) or 0.0) if margins_info else float(self.capital)
@@ -608,13 +614,13 @@ class LiveManager(KiteBrokerMixin):
         if shortfall:
             now_mono = time.monotonic()
             last_fail = getattr(self, '_margin_fail_log_mono', {}).get(opt_type)
-            if last_fail is None or (now_mono - last_fail) >= 60.0:
+            if last_fail is None or (now_mono - last_fail) >= 900.0:
                 if not hasattr(self, '_margin_fail_log_mono'):
                     self._margin_fail_log_mono = {}
                 self._margin_fail_log_mono[opt_type] = now_mono
                 self.add_log(f"🔴 Pre-trade Margin Check FAILED ({self.mode}): Available ₹{avail_display:.2f} < Required ₹{req_display:.2f} (15% buffer). Entry Suppressed.")
                 record_runtime_anomaly("MARGIN_ENTRY_SUPPRESSED", {"leg": opt_type, "mode": self.mode, "avail": round(avail_display, 2), "req": round(req_display, 2)})
-                send_telegram_alert(f"🔴 <b>MARGIN CHECK FAILED ({self.mode})</b>\nAvail: ₹{avail_display:.2f} | Req: ₹{req_display:.2f}\nEntry Skipped.")
+                send_telegram_alert(f"🔴 <b>MARGIN CHECK FAILED ({self.mode})</b>\nAvail: ₹{avail_display:.2f} | Req: ₹{req_display:.2f}\nEntry Skipped (muted 15m).")
             return False
         if hasattr(self, '_margin_fail_log_mono'):
             self._margin_fail_log_mono.pop(opt_type, None)
@@ -1103,13 +1109,45 @@ class LiveManager(KiteBrokerMixin):
 
             test_ce = self.get_option_symbol(25000, 'CE', current_time)
             test_pe = self.get_option_symbol(25000, 'PE', current_time)
-            quotes = self.kite.quote([test_ce, test_pe])
+            quotes = self.kite.quote(["NSE:NIFTY 50", test_ce, test_pe])
             ce_tok = quotes.get(test_ce, {}).get("instrument_token")
             pe_tok = quotes.get(test_pe, {}).get("instrument_token")
+            spot_est = float((quotes.get("NSE:NIFTY 50") or {}).get("last_price", 0.0) or self.spot_price or 0.0)
 
             if ce_tok and pe_tok:
                 self.preflight_completed_date = today_str
                 self.add_log(f"✅ [Pre-Flight Passed] Expiry {exp} validated. CE: {test_ce} ({ce_tok}) | PE: {test_pe} ({pe_tok}). System ready for 09:30.")
+                if spot_est > 0 and self.mode in ("LIVE", "LIVE_REAL"):
+                    try:
+                        st_type = getattr(self, 'strategy_type', 'BOTH')
+                        pe_k = round_to_nearest_strike(spot_est + getattr(self, 'strike_offset_pe', 100))
+                        ce_k = round_to_nearest_strike(spot_est + getattr(self, 'strike_offset_ce', -100))
+                        pf_orders = []
+                        if st_type in ('PE_SELL', 'BOTH'):
+                            sym_p = self.get_option_symbol(pe_k, 'PE', current_time)
+                            if sym_p:
+                                pf_orders.append({"exchange": "NFO", "tradingsymbol": sym_p.split(":")[-1], "transaction_type": "SELL", "variety": "regular", "product": "NRML", "order_type": "MARKET", "quantity": 2 * self.lot_size})
+                        if st_type in ('CE_SELL', 'BOTH'):
+                            sym_c = self.get_option_symbol(ce_k, 'CE', current_time)
+                            if sym_c:
+                                pf_orders.append({"exchange": "NFO", "tradingsymbol": sym_c.split(":")[-1], "transaction_type": "SELL", "variety": "regular", "product": "NRML", "order_type": "MARKET", "quantity": 2 * self.lot_size})
+                        if pf_orders:
+                            bm = self.kite.basket_order_margins(pf_orders)
+                            if isinstance(bm, dict):
+                                fin_m = float((bm.get("final") or {}).get("total", 0.0) or 0.0)
+                                ini_m = float((bm.get("initial") or {}).get("total", 0.0) or 0.0)
+                                req_safe = round(max(fin_m * 1.15, ini_m), 2) if (fin_m > 0 or ini_m > 0) else 0.0
+                                if self.mode == "LIVE_REAL":
+                                    live_m = self.get_live_broker_margins() or {}
+                                    avail_cap = float(live_m.get("total", 0.0) or self.capital)
+                                else:
+                                    avail_cap = float(self.capital)
+                                if req_safe > 0 and avail_cap < req_safe:
+                                    self.add_log(f"⚠️ [PRE-FLIGHT MARGIN HEADROOM] {st_type} 2-lot margin requires ₹{req_safe:,.2f} (Final ₹{fin_m:,.2f}, Initial ₹{ini_m:,.2f}) > Capital ₹{avail_cap:,.2f}. Entries may be suppressed on Expiry/ELM spikes.")
+                                    record_runtime_anomaly("PREFLIGHT_MARGIN_SHORTFALL", {"strategy_type": st_type, "avail": round(avail_cap, 2), "req_safe": req_safe, "final": round(fin_m, 2), "initial": round(ini_m, 2)})
+                                    send_telegram_alert(f"⚠️ <b>PRE-FLIGHT MARGIN WARNING</b>\n{st_type} 2-Lot Safe Req: <b>₹{req_safe:,.2f}</b>\nAvailable Capital: <b>₹{avail_cap:,.2f}</b>\nCheck ELM / top up margin before 09:30.")
+                    except Exception as m_ex:
+                        print(f"Notice in pre-flight margin headroom check: {m_ex}")
                 return True
             self.add_log(f"⚠️ [Pre-Flight Alert] Token lookup failed on test strikes: CE={ce_tok}, PE={pe_tok}. Triggering proactive self-healing probe...")
             self.probe_symbol_permutations(25000, 'CE', exp)

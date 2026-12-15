@@ -650,6 +650,8 @@ class KiteBrokerMixin:
                         self._cached_calculated_margins = margin_res
                         self._cached_calculated_margins_time = now_ts
                         self._cached_calculated_margins_key = cache_key
+                        self._last_basket_initial_margin = round(init_total, 2)
+                        self._last_basket_initial_key = cache_key
                         return margin_res
             except Exception as e:
                 print(f"Error fetching margins from Zerodha API: {e}. Using fallback calculation.")
@@ -664,6 +666,8 @@ class KiteBrokerMixin:
         self._cached_calculated_margins = margin_res
         self._cached_calculated_margins_time = now_ts
         self._cached_calculated_margins_key = cache_key
+        self._last_basket_initial_margin = 0.0
+        self._last_basket_initial_key = cache_key
         return margin_res
 
     def get_margin_metrics(self):
@@ -682,10 +686,61 @@ class KiteBrokerMixin:
             span_per_lot = 135000.0 * (self.lot_size / 65.0)
             exp_per_lot = 35000.0 * (self.lot_size / 65.0)
             single_leg_margin = span_per_lot + exp_per_lot
-            unhedged_max = single_leg_margin * 4
-            hedged_max = (span_per_lot * 2) + (exp_per_lot * 4)
+            unhedged_max = single_leg_margin * (2 if getattr(self, 'strategy_type', 'BOTH') in ('PE_SELL', 'CE_SELL') else 4)
+            hedged_max = single_leg_margin * 2 if getattr(self, 'strategy_type', 'BOTH') in ('PE_SELL', 'CE_SELL') else ((span_per_lot * 2) + (exp_per_lot * 4))
             metrics["max_strategy_required_margin"] = round(hedged_max, 2)
-            metrics["hedging_benefit_amount"] = round(unhedged_max - hedged_max, 2)
+            metrics["hedging_benefit_amount"] = round(max(0.0, unhedged_max - hedged_max), 2)
+
+            if getattr(self, 'kite', None) is not None:
+                try:
+                    cur_dt = self.get_current_time()
+                    st_type = getattr(self, 'strategy_type', 'BOTH')
+                    pe_k = (self.strategy_state.get('PE') or {}).get('strike')
+                    ce_k = (self.strategy_state.get('CE') or {}).get('strike')
+                    if not pe_k or not ce_k:
+                        spot_est = float(getattr(self, 'spot_price', 0.0) or 0.0)
+                        if spot_est <= 0:
+                            q_spot = self.kite.quote(["NSE:NIFTY 50"])
+                            spot_est = float((q_spot.get("NSE:NIFTY 50") or {}).get("last_price", 0.0) or 0.0)
+                        if spot_est > 0:
+                            from engine import round_to_nearest_strike
+                            pe_k = pe_k or round_to_nearest_strike(spot_est + getattr(self, 'strike_offset_pe', 100))
+                            ce_k = ce_k or round_to_nearest_strike(spot_est + getattr(self, 'strike_offset_ce', -100))
+                    flat_key = (cur_dt.strftime('%Y-%m-%d') if hasattr(cur_dt, 'strftime') else str(cur_dt)[:10], st_type, self.lot_size, pe_k, ce_k)
+                    now_ts = time.time()
+                    cached_flat = getattr(self, '_cached_flat_strategy_margin', None)
+                    if cached_flat and getattr(self, '_cached_flat_strategy_margin_key', None) == flat_key and (now_ts - getattr(self, '_cached_flat_strategy_margin_time', 0.0)) < 300.0:
+                        metrics["max_strategy_required_margin"], metrics["hedging_benefit_amount"] = cached_flat
+                    else:
+                        full_legs = []
+                        if st_type in ('PE_SELL', 'BOTH') and pe_k:
+                            full_legs.append(('PE', pe_k))
+                        if st_type in ('CE_SELL', 'BOTH') and ce_k:
+                            full_legs.append(('CE', ce_k))
+                        full_orders = []
+                        for opt, k in full_legs:
+                            sym = self.get_option_symbol(k, opt, cur_dt)
+                            if sym:
+                                full_orders.append({
+                                    "exchange": "NFO", "tradingsymbol": sym.replace("NFO:", ""),
+                                    "transaction_type": "SELL", "variety": "regular",
+                                    "product": "NRML", "order_type": "MARKET", "quantity": 2 * self.lot_size,
+                                })
+                        if full_orders:
+                            bm_full = self.kite.basket_order_margins(full_orders)
+                            if isinstance(bm_full, dict):
+                                fin_full = float((bm_full.get('final') or {}).get('total', 0.0) or 0.0)
+                                ini_full = float((bm_full.get('initial') or {}).get('total', 0.0) or 0.0)
+                                req_full = round(fin_full if fin_full > 0 else ini_full, 2)
+                                if req_full > 0:
+                                    hedge_ben = round(max(0.0, ini_full - req_full), 2)
+                                    metrics["max_strategy_required_margin"] = req_full
+                                    metrics["hedging_benefit_amount"] = hedge_ben
+                                    self._cached_flat_strategy_margin = (req_full, hedge_ben)
+                                    self._cached_flat_strategy_margin_key = flat_key
+                                    self._cached_flat_strategy_margin_time = now_ts
+                except Exception:
+                    pass
 
             if self.mode == "LIVE_REAL" and self.kite is not None:
                 try:

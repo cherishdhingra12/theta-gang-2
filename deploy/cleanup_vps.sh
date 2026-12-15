@@ -12,6 +12,7 @@ ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no "$VPS_USER@$VPS_HOST" bash -s <<EO
 set -euo pipefail
 cd "$REMOTE_DIR"
 rm -f backtest_trades_1mo.csv config.json.bak-* pre_flight_certification_*.md nifty_bot_memory.md project_memory.md
+rm -f live_bot/live_feed.py.bak_* live_bot/market_client.py
 find "$REMOTE_DIR" -name '._*' -delete
 echo "Cleaned stale VPS scratch artifacts in $REMOTE_DIR"
 ls -la "$REMOTE_DIR"

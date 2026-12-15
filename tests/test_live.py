@@ -2586,6 +2586,77 @@ class TestLiveFeedEngine(unittest.TestCase):
         self.assertEqual(len(ticks), 1)
         self.assertAlmostEqual(ticks[0]['account']['balance'], 490000.0, places=2)
 
+    def test_get_margin_metrics_queries_live_basket_on_expiry_when_flat(self):
+        """Dec 15 WS1: Flat get_margin_metrics queries live basket_order_margins (reflecting ELM) & caches 300s."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.strategy_type = "BOTH"
+        mgr.capital = 675000.0
+        mgr.lot_size = 65
+        mgr.spot_price = 25950.0
+        mgr.kite = MagicMock()
+        mgr.kite.basket_order_margins.return_value = {"initial": {"total": 604784.74}, "final": {"total": 578752.24}}
+        mgr.strategy_state = {'PE': {'strike': 26050, 'position': None}, 'CE': {'strike': 25850, 'position': None}}
+        with patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"):
+            m1 = mgr.get_margin_metrics()
+            m2 = mgr.get_margin_metrics()
+        self.assertAlmostEqual(m1['max_strategy_required_margin'], 578752.24, places=2)
+        self.assertAlmostEqual(m1['hedging_benefit_amount'], 26032.5, places=2)
+        self.assertEqual(m2['max_strategy_required_margin'], m1['max_strategy_required_margin'])
+        self.assertEqual(mgr.kite.basket_order_margins.call_count, 1)
+
+    def test_preflight_margin_headroom_alerts_once_on_expiry_shortfall(self):
+        """Dec 15 WS2: 09:15 preflight flags PREFLIGHT_MARGIN_SHORTFALL early without blocking token validation."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.strategy_type = "BOTH"
+        mgr.capital = 500000.0
+        mgr.lot_size = 65
+        mgr.kite = MagicMock()
+        mgr.kite.quote.return_value = {
+            "NSE:NIFTY 50": {"last_price": 25950.0},
+            "NFO:NIFTY26D1525000CE": {"instrument_token": 111},
+            "NFO:NIFTY26D1525000PE": {"instrument_token": 222},
+        }
+        mgr.kite.basket_order_margins.return_value = {"initial": {"total": 604784.74}, "final": {"total": 578752.24}}
+        ist = pytz.timezone('Asia/Kolkata')
+        now = ist.localize(datetime.datetime(2026, 12, 15, 9, 15, 5))
+        with patch.object(mgr, '_ensure_nfo_instruments', return_value=[]), \
+             patch.object(mgr, 'get_nearest_nifty_expiry', return_value=datetime.date(2026, 12, 15)), \
+             patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch('live_feed.send_telegram_alert') as mock_tg:
+            ok = mgr.preflight_health_check(now)
+        self.assertTrue(ok)
+        mock_tg.assert_called_once()
+        self.assertIn("PRE-FLIGHT MARGIN HEADROOM", mgr.logs[-1])
+        kb = live_feed.load_symbol_knowledge()
+        self.assertTrue(any(a.get('category') == 'PREFLIGHT_MARGIN_SHORTFALL' for a in kb.get('anomalies', [])))
+
+    def test_margin_anomaly_and_15m_telegram_dedup_prevents_21x_flood(self):
+        """Dec 15 WS2: MARGIN_ENTRY_SUPPRESSED dedups 1/hr in anomalies and 1/15m in logs/Telegram."""
+        mgr = LiveManager()
+        mgr.mode = "LIVE"
+        mgr.capital = 500000.0
+        mgr.lot_size = 65
+        mgr.kite = MagicMock()
+        mgr.kite.basket_order_margins.return_value = {"initial": {"total": 470101.32}, "final": {"total": 453149.32}}
+        mgr.strategy_state = {'PE': {'strike': 26050, 'position': None}, 'CE': {'strike': 25850, 'position': None}}
+        now = datetime.datetime(2026, 12, 15, 9, 30, 0)
+        clk = [100.0]
+        with patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D15{k}{ot}"), \
+             patch('live_feed.send_telegram_alert') as mock_tg, \
+             patch('live_feed.time.monotonic', side_effect=lambda: clk[0]):
+            for ts in (100.0, 170.0, 400.0, 999.0):
+                clk[0] = ts
+                self.assertFalse(mgr._check_entry_margin_ok('PE', 2, now))
+            self.assertEqual(mock_tg.call_count, 1)
+            clk[0] = 1005.0  # >900s elapsed since first alert -> second alert permitted
+            self.assertFalse(mgr._check_entry_margin_ok('PE', 2, now))
+            self.assertEqual(mock_tg.call_count, 2)
+        kb = live_feed.load_symbol_knowledge()
+        sup_cnt = sum(1 for a in kb.get('anomalies', []) if a.get('category') == 'MARGIN_ENTRY_SUPPRESSED')
+        self.assertEqual(sup_cnt, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
