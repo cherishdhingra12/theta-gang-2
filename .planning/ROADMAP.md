@@ -23,4 +23,5 @@
 - [x] Deploy Phase 1 code to Oracle VPS (`140.238.241.115`) and apply `127.0.0.1:8001` Nginx bind with HttpOnly session cookies & CSRF protection.
 - [x] Complete final `LIVE_REAL` execution, backtester/playback `65x` charge parity, `min_day_high=90.0` floor, slippage/health EOD telemetry, and `/live` + `/` guardrail UI exposure (`85/85` tests).
 - [x] Complete Part 1 audit remediation & self-healing fixes (`_sync_session` fallback, `1-vs-2` lot drift heal, `2027` holiday table + custom overlay + alert, `09:30` initial quote sync, net-PnL metrics, `/paper` guardrails, lazy Playwright import, `90/90` tests).
-- [ ] Complete remaining `6` of `10` clean `1:1` Virtual `LIVE` parity sessions (`4/10` done: `2026-12-09..14`), execute Part 2 (`Stage A -> B -> C`) with funded `1`-lot `LIVE_REAL` smoke test, then begin full `LIVE_REAL` burn-in.
+- [x] Complete Dec 15 Expiry ELM hardening & Option A `₹6,75,000` calibration (live flat `basket_order_margins()`, `initial` guard, `09:15` headroom diagnostic, `15m`/1-hr dedup, VPS orphan cleanup, stopped margin hydration, `HOLIDAY_CALENDAR_UNVERIFIED` weekly dedup).
+- [ ] Complete remaining `5` of `10` clean `1:1` Virtual `LIVE` parity sessions (`5/10` done: `2026-12-09..15`) under `₹6.75L` Option A sizing, finalize `2027` NSE circular, run supervised `1`-lot `LIVE_REAL` smoke test, then begin full `LIVE_REAL` burn-in.

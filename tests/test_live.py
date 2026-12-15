@@ -2657,6 +2657,57 @@ class TestLiveFeedEngine(unittest.TestCase):
         sup_cnt = sum(1 for a in kb.get('anomalies', []) if a.get('category') == 'MARGIN_ENTRY_SUPPRESSED')
         self.assertEqual(sup_cnt, 1)
 
+    def test_margin_snapshot_persistence_and_weekly_calendar_dedup(self):
+        """Verify stopped fallback uses expiry/strategy heuristics + persisted snapshot, and holiday alerts dedup across restarts."""
+        mgr = LiveManager()
+        mgr.strategy_type = "BOTH"
+        mgr.lot_size = 65
+        ist = pytz.timezone('Asia/Kolkata')
+        tue_dt = ist.localize(datetime.datetime(2026, 12, 15, 16, 0, 0))
+        wed_dt = ist.localize(datetime.datetime(2026, 12, 16, 16, 0, 0))
+
+        with patch.object(mgr, 'get_nearest_nifty_expiry', return_value=tue_dt):
+            exp_both, exp_ben, is_exp = mgr.estimate_strategy_margin_fallback("BOTH", 65, tue_dt)
+            exp_pe, exp_pe_ben, _ = mgr.estimate_strategy_margin_fallback("PE_SELL", 65, tue_dt)
+            norm_both, norm_ben, is_norm_exp = mgr.estimate_strategy_margin_fallback("BOTH", 65, wed_dt)
+        self.assertTrue(is_exp)
+        self.assertFalse(is_norm_exp)
+        self.assertAlmostEqual(exp_both, 578750.0, places=2)
+        self.assertAlmostEqual(exp_pe, 453000.0, places=2)
+        self.assertEqual(exp_pe_ben, 0.0)
+        self.assertAlmostEqual(norm_both, 410000.0, places=2)
+        self.assertAlmostEqual(norm_ben, 270000.0, places=2)
+
+        # Connected call persists last_margin_snapshot; disconnected call reuses same-day snapshot
+        mgr.get_current_time = lambda: wed_dt
+        mgr.spot_price = 26000.0
+        mgr.kite = MagicMock()
+        mgr.kite.basket_order_margins.return_value = {"initial": {"total": 520000.0}, "final": {"total": 405500.0}}
+        mgr.strategy_state = {'PE': {'strike': 26100, 'position': None}, 'CE': {'strike': 25900, 'position': None}}
+        with patch.object(mgr, 'get_option_symbol', side_effect=lambda k, ot, dt: f"NFO:NIFTY26D22{k}{ot}"):
+            live_m = mgr.get_margin_metrics()
+        self.assertAlmostEqual(live_m['max_strategy_required_margin'], 405500.0, places=2)
+        mgr.kite = None
+        off_m = mgr.get_margin_metrics()
+        self.assertAlmostEqual(off_m['max_strategy_required_margin'], 405500.0, places=2)
+
+        # Weekly holiday calendar anomaly must record only once per ISO week across scheduler restarts
+        from scheduler import AutoPilotScheduler
+        cov_warn = {'covered': False, 'verified': False, 'target_years': [2026, 2027], 'warnings': ['Provisional 2027']}
+        with patch('scheduler.datetime.datetime') as mock_dt_cls, \
+             patch('scheduler.get_holiday_calendar_status', return_value=cov_warn), \
+             patch('scheduler.get_market_day_status', return_value=(False, 'Weekend')), \
+             patch('live_feed.send_telegram_alert') as mock_tg:
+            mock_dt_cls.now.return_value = tue_dt
+            for _restart in range(2):
+                s = AutoPilotScheduler(mgr)
+                s.running = True
+                with patch('scheduler.time.sleep', side_effect=lambda _t: setattr(s, 'running', False)):
+                    s._scheduler_loop()
+        anoms = [a for a in live_feed.load_symbol_knowledge().get('anomalies', []) if a.get('category') == 'HOLIDAY_CALENDAR_UNVERIFIED']
+        self.assertEqual(len(anoms), 1)
+        mock_tg.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

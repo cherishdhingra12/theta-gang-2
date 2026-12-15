@@ -89,12 +89,36 @@ class AutoPilotScheduler:
                         cov = get_holiday_calendar_status(now)
                         if cov.get("warnings"):
                             self._last_holiday_cov_warn_date = current_date
+                            iso_y, iso_w, _ = current_date.isocalendar()
+                            iso_week_tag = f"{iso_y}-W{iso_w:02d}"
+                            target_years = cov.get("target_years", [])
+                            already_recorded_week = False
+                            if lf and hasattr(lf, 'load_symbol_knowledge'):
+                                try:
+                                    anoms = (lf.load_symbol_knowledge() or {}).get("anomalies", [])
+                                    for a in anoms:
+                                        if a.get("category") != "HOLIDAY_CALENDAR_UNVERIFIED":
+                                            continue
+                                        ts_str = str(a.get("timestamp", ""))[:10]
+                                        same_week = (a.get("iso_week") == iso_week_tag)
+                                        if not same_week and len(ts_str) == 10:
+                                            try:
+                                                ay, aw, _ = datetime.date.fromisoformat(ts_str).isocalendar()
+                                                same_week = f"{ay}-W{aw:02d}" == iso_week_tag
+                                            except Exception:
+                                                same_week = False
+                                        if same_week and a.get("years") == target_years:
+                                            already_recorded_week = True
+                                            break
+                                except Exception:
+                                    pass
                             warn_txt = " | ".join(cov["warnings"])
                             self.live_manager.add_log(f"⚠️ [HOLIDAY CALENDAR CHECK] {warn_txt}")
-                            if lf and hasattr(lf, 'record_runtime_anomaly'):
-                                lf.record_runtime_anomaly("HOLIDAY_CALENDAR_UNVERIFIED", {"years": cov.get("target_years", []), "warnings": cov["warnings"]})
-                            if lf and hasattr(lf, 'send_telegram_alert'):
-                                lf.send_telegram_alert(f"⚠️ <b>HOLIDAY CALENDAR ACTION NEEDED</b>\n{warn_txt}")
+                            if not already_recorded_week:
+                                if lf and hasattr(lf, 'record_runtime_anomaly'):
+                                    lf.record_runtime_anomaly("HOLIDAY_CALENDAR_UNVERIFIED", {"years": target_years, "iso_week": iso_week_tag, "warnings": cov["warnings"]})
+                                if lf and hasattr(lf, 'send_telegram_alert'):
+                                    lf.send_telegram_alert(f"⚠️ <b>HOLIDAY CALENDAR ACTION NEEDED</b>\n{warn_txt}")
 
                 self._check_memory_pressure()
 

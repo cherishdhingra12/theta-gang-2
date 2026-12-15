@@ -213,6 +213,36 @@ class TestAppRoutes(unittest.TestCase):
             self.assertEqual(bt_floor.status_code, 200)
             self.assertEqual(bt_floor.get_json()['total_trades'], 0)
 
+    def test_stopped_margin_info_respects_strategy_expiry_and_last_snapshot(self):
+        today_str = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%Y-%m-%d')
+        with patch.dict(os.environ, {'BASIC_AUTH_USER': 'admin', 'BASIC_AUTH_PASS': 'admin'}, clear=False):
+            # 1) Persisted same-day live snapshot wins over static estimate when STOPPED
+            with open(live_feed.CONFIG_PATH, 'w') as f:
+                json.dump({'mode': 'LIVE', 'capital': 675000.0, 'strategy_type': 'BOTH', 'lot_size': 65}, f)
+            with open(live_feed.SYMBOL_KNOWLEDGE_PATH, 'w') as f:
+                json.dump({
+                    'expiries': {},
+                    'anomalies': [],
+                    'last_margin_snapshot': {
+                        'date': today_str,
+                        'strategy_type': 'BOTH',
+                        'lot_size': 65,
+                        'required_margin': 578752.24,
+                        'hedging_benefit': 26032.5,
+                    },
+                }, f)
+            m_snap = self.client.get('/api/live/margin-info', headers=self.auth_hdr).get_json()
+            self.assertAlmostEqual(m_snap['max_strategy_required_margin'], 578752.24, places=2)
+            self.assertAlmostEqual(m_snap['hedging_benefit_amount'], 26032.5, places=2)
+            self.assertAlmostEqual(m_snap['total_account_balance'], 675000.0, places=2)
+
+            # 2) Switching strategy_type to PE_SELL ignores BOTH snapshot and uses single-leg estimate
+            with open(live_feed.CONFIG_PATH, 'w') as f:
+                json.dump({'mode': 'LIVE', 'capital': 675000.0, 'strategy_type': 'PE_SELL', 'lot_size': 65}, f)
+            m_pe = self.client.get('/api/live/margin-info', headers=self.auth_hdr).get_json()
+            self.assertIn(m_pe['max_strategy_required_margin'], (340000.0, 453000.0))
+            self.assertEqual(m_pe['hedging_benefit_amount'], 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

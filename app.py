@@ -634,20 +634,15 @@ def api_live_totp():
 def api_live_margin_info():
     try:
         from live_feed import live_manager
-        metrics = live_manager.get_margin_metrics()
         if live_manager.status == "STOPPED":
             hyd = _get_stopped_hydration(live_manager)
-            span_per_lot = 135000.0 * (hyd['lot_size'] / 65.0)
-            exp_per_lot = 35000.0 * (hyd['lot_size'] / 65.0)
-            unhedged_max = (span_per_lot + exp_per_lot) * 4
-            hedged_max = (span_per_lot * 2) + (exp_per_lot * 4)
+            metrics = live_manager.get_margin_metrics(config_override=hyd['config'])
             metrics['mode'] = hyd['mode']
             metrics['is_real_account'] = (hyd['mode'] == 'LIVE_REAL' and live_manager.kite is not None)
             metrics['total_account_balance'] = hyd['account']['balance']
             metrics['available_margin'] = hyd['account']['balance']
-            metrics['max_strategy_required_margin'] = round(hedged_max, 2)
-            metrics['hedging_benefit_amount'] = round(unhedged_max - hedged_max, 2)
-        return jsonify(metrics)
+            return jsonify(metrics)
+        return jsonify(live_manager.get_margin_metrics())
     except Exception as e:
         return _internal_error('/api/live/margin-info', e)
 

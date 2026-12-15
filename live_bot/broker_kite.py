@@ -670,31 +670,65 @@ class KiteBrokerMixin:
         self._last_basket_initial_key = cache_key
         return margin_res
 
-    def get_margin_metrics(self):
+    def estimate_strategy_margin_fallback(self, strategy_type=None, lot_size=None, ref_dt=None):
+        """Return expiry- & strategy-aware baseline (required_margin, hedging_benefit, is_expiry_day)."""
+        st_type = str(strategy_type or getattr(self, 'strategy_type', 'BOTH') or 'BOTH')
+        ls = int(lot_size or getattr(self, 'lot_size', 65) or 65)
+        scale = ls / 65.0
+        cur_dt = ref_dt or self.get_current_time()
+        nearest_exp = self.get_nearest_nifty_expiry(cur_dt) if hasattr(self, 'get_nearest_nifty_expiry') else None
+        ref_d = cur_dt.date() if isinstance(cur_dt, datetime.datetime) else cur_dt
+        exp_d = nearest_exp.date() if isinstance(nearest_exp, datetime.datetime) else nearest_exp
+        is_expiry_day = bool(exp_d and ref_d and exp_d == ref_d)
+        single_only = st_type in ('PE_SELL', 'CE_SELL')
+
+        if is_expiry_day:
+            # Calibrated against live Zerodha Expiry-Day ELM basket quotes
+            single_leg_2l = 453000.0 * scale
+            strangle_hedged = 578750.0 * scale
+            strangle_unhedged = single_leg_2l * 2.0
+        else:
+            span_per_lot = 135000.0 * scale
+            exp_per_lot = 35000.0 * scale
+            single_leg_2l = (span_per_lot + exp_per_lot) * 2.0
+            strangle_hedged = (span_per_lot * 2.0) + (exp_per_lot * 4.0)
+            strangle_unhedged = single_leg_2l * 2.0
+
+        req_margin = single_leg_2l if single_only else strangle_hedged
+        hedge_benefit = 0.0 if single_only else max(0.0, strangle_unhedged - strangle_hedged)
+        return round(req_margin, 2), round(hedge_benefit, 2), is_expiry_day
+
+    def get_margin_metrics(self, config_override=None):
         """Calculate real-time Zerodha Margin metrics and Hedging benefits."""
+        eff_cfg = config_override if isinstance(config_override, dict) else {}
+        eff_mode = str(eff_cfg.get('mode', self.mode) or self.mode)
+        eff_cap = float(eff_cfg.get('capital', self.capital) or self.capital)
+        eff_st_type = str(eff_cfg.get('strategy_type', getattr(self, 'strategy_type', 'BOTH')) or 'BOTH')
+        eff_lot_size = int(eff_cfg.get('lot_size', self.lot_size) or self.lot_size)
+
         metrics = {
-            "mode": self.mode,
-            "is_real_account": (self.mode == "LIVE_REAL" and self.kite is not None),
+            "mode": eff_mode,
+            "is_real_account": (eff_mode == "LIVE_REAL" and self.kite is not None),
             "utilized_margin": 0.0,
-            "available_margin": round(self.capital, 2),
-            "total_account_balance": round(self.capital + self.realized_pnl - getattr(self, 'realized_charges', 0.0), 2),
+            "available_margin": round(eff_cap, 2),
+            "total_account_balance": round(eff_cap + self.realized_pnl - getattr(self, 'realized_charges', 0.0), 2),
             "max_strategy_required_margin": 0.0,
             "hedging_benefit_amount": 0.0,
             "utilization_pct": 0.0,
         }
         try:
-            span_per_lot = 135000.0 * (self.lot_size / 65.0)
-            exp_per_lot = 35000.0 * (self.lot_size / 65.0)
+            cur_dt = self.get_current_time()
+            cur_date_str = cur_dt.strftime('%Y-%m-%d') if hasattr(cur_dt, 'strftime') else str(cur_dt)[:10]
+            hedged_max, hedge_ben_est, _is_exp = self.estimate_strategy_margin_fallback(eff_st_type, eff_lot_size, cur_dt)
+            metrics["max_strategy_required_margin"] = hedged_max
+            metrics["hedging_benefit_amount"] = hedge_ben_est
+
+            span_per_lot = 135000.0 * (eff_lot_size / 65.0)
+            exp_per_lot = 35000.0 * (eff_lot_size / 65.0)
             single_leg_margin = span_per_lot + exp_per_lot
-            unhedged_max = single_leg_margin * (2 if getattr(self, 'strategy_type', 'BOTH') in ('PE_SELL', 'CE_SELL') else 4)
-            hedged_max = single_leg_margin * 2 if getattr(self, 'strategy_type', 'BOTH') in ('PE_SELL', 'CE_SELL') else ((span_per_lot * 2) + (exp_per_lot * 4))
-            metrics["max_strategy_required_margin"] = round(hedged_max, 2)
-            metrics["hedging_benefit_amount"] = round(max(0.0, unhedged_max - hedged_max), 2)
 
             if getattr(self, 'kite', None) is not None:
                 try:
-                    cur_dt = self.get_current_time()
-                    st_type = getattr(self, 'strategy_type', 'BOTH')
                     pe_k = (self.strategy_state.get('PE') or {}).get('strike')
                     ce_k = (self.strategy_state.get('CE') or {}).get('strike')
                     if not pe_k or not ce_k:
@@ -706,16 +740,16 @@ class KiteBrokerMixin:
                             from engine import round_to_nearest_strike
                             pe_k = pe_k or round_to_nearest_strike(spot_est + getattr(self, 'strike_offset_pe', 100))
                             ce_k = ce_k or round_to_nearest_strike(spot_est + getattr(self, 'strike_offset_ce', -100))
-                    flat_key = (cur_dt.strftime('%Y-%m-%d') if hasattr(cur_dt, 'strftime') else str(cur_dt)[:10], st_type, self.lot_size, pe_k, ce_k)
+                    flat_key = (cur_date_str, eff_st_type, eff_lot_size, pe_k, ce_k)
                     now_ts = time.time()
                     cached_flat = getattr(self, '_cached_flat_strategy_margin', None)
                     if cached_flat and getattr(self, '_cached_flat_strategy_margin_key', None) == flat_key and (now_ts - getattr(self, '_cached_flat_strategy_margin_time', 0.0)) < 300.0:
                         metrics["max_strategy_required_margin"], metrics["hedging_benefit_amount"] = cached_flat
                     else:
                         full_legs = []
-                        if st_type in ('PE_SELL', 'BOTH') and pe_k:
+                        if eff_st_type in ('PE_SELL', 'BOTH') and pe_k:
                             full_legs.append(('PE', pe_k))
-                        if st_type in ('CE_SELL', 'BOTH') and ce_k:
+                        if eff_st_type in ('CE_SELL', 'BOTH') and ce_k:
                             full_legs.append(('CE', ce_k))
                         full_orders = []
                         for opt, k in full_legs:
@@ -724,7 +758,7 @@ class KiteBrokerMixin:
                                 full_orders.append({
                                     "exchange": "NFO", "tradingsymbol": sym.replace("NFO:", ""),
                                     "transaction_type": "SELL", "variety": "regular",
-                                    "product": "NRML", "order_type": "MARKET", "quantity": 2 * self.lot_size,
+                                    "product": "NRML", "order_type": "MARKET", "quantity": 2 * eff_lot_size,
                                 })
                         if full_orders:
                             bm_full = self.kite.basket_order_margins(full_orders)
@@ -739,6 +773,36 @@ class KiteBrokerMixin:
                                     self._cached_flat_strategy_margin = (req_full, hedge_ben)
                                     self._cached_flat_strategy_margin_key = flat_key
                                     self._cached_flat_strategy_margin_time = now_ts
+                                    try:
+                                        lf_mod = _lf()
+                                        last_p = getattr(self, '_last_persisted_margin_snap', None)
+                                        if lf_mod and last_p != (cur_date_str, eff_st_type, eff_lot_size, req_full):
+                                            sk = lf_mod.load_symbol_knowledge()
+                                            sk['last_margin_snapshot'] = {
+                                                'date': cur_date_str,
+                                                'strategy_type': eff_st_type,
+                                                'lot_size': eff_lot_size,
+                                                'required_margin': req_full,
+                                                'hedging_benefit': hedge_ben,
+                                            }
+                                            lf_mod.save_symbol_knowledge(sk)
+                                            self._last_persisted_margin_snap = (cur_date_str, eff_st_type, eff_lot_size, req_full)
+                                    except Exception:
+                                        pass
+                except Exception:
+                    pass
+            else:
+                try:
+                    lf_mod = _lf()
+                    snap = ((lf_mod.load_symbol_knowledge() or {}) if lf_mod else {}).get('last_margin_snapshot') or {}
+                    if (
+                        snap.get('date') == cur_date_str
+                        and snap.get('strategy_type') == eff_st_type
+                        and int(snap.get('lot_size', 0) or 0) == eff_lot_size
+                        and float(snap.get('required_margin', 0.0) or 0.0) > 0
+                    ):
+                        metrics["max_strategy_required_margin"] = round(float(snap['required_margin']), 2)
+                        metrics["hedging_benefit_amount"] = round(float(snap.get('hedging_benefit', 0.0) or 0.0), 2)
                 except Exception:
                     pass
 
